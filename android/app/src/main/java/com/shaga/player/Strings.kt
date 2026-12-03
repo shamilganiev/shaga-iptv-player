@@ -162,7 +162,35 @@ object S {
             "atWord" to "at",
             "stEnded" to "The end. Press OK to watch again.",
             "playlistsRow" to "Playlists",
-            "epgLoadingMb" to "Loading the TV guide… {n} MB"
+            "epgLoadingMb" to "Loading the TV guide… {n} MB",
+            "findNext" to "Next",
+            "findDepthMsg" to "How far back to search? Ahead it is always 24 hours. Deeper than one day — only channels with an archive.",
+            "findScanWarn" to "Descriptions are searched in the whole TV guide file over the network. It can take several minutes; you can stop it.",
+            "depth1" to "1 day",
+            "depth3" to "3 days",
+            "depthMax" to "Maximum",
+            "findScanMsg" to "Reading the TV guide file: {a} of {b} MB",
+            "stopWord" to "Stop",
+            "findErrBusy" to "The TV guide is still loading. Search in descriptions is possible after it loads.",
+            "findErrNet" to "The TV guide file could not be read over the network.",
+            "findStopped" to "Search stopped. Nothing found in the part that was read.",
+            "loadMore" to "+ Load one more day",
+            "loadMoreHint" to "OK — add the previous day of the guide",
+            "archStart" to "— start of the channel archive: {n} days —",
+            "archStartHint" to "The archive of this channel does not go deeper",
+            "epgAlready" to "The TV guide is already loading",
+            "wdays" to "Sun,Mon,Tue,Wed,Thu,Fri,Sat",
+            "archNoStart" to "The archive of this programme is not available",
+            "archBroken" to "The archive stream broke off. Try again a bit later",
+            "epgFresh" to "up to date: updated {ago}, {n}",
+            "epgOld" to "out of date: updated {ago}, could not refresh",
+            "epgRefreshing" to "updating… {p} MB; now: updated {ago}",
+            "epgLoadingP" to "loading… {p} MB",
+            "agoMin" to "{n} min ago",
+            "agoHour" to "{n} h ago",
+            "plUpdated" to "updated at {t}",
+            "plUpdating" to "saved copy, updating…",
+            "favNoAdult" to "Channels of 18+ groups are not added to Favorites"
         ),
         "es" to mapOf(
             "welcomeTitle" to "Bienvenido a ShaGa IPTV Player",
@@ -319,7 +347,35 @@ object S {
             "atWord" to "a las",
             "stEnded" to "Fin. Pulsa OK para verlo de nuevo.",
             "playlistsRow" to "Listas",
-            "epgLoadingMb" to "Cargando la guía… {n} MB"
+            "epgLoadingMb" to "Cargando la guía… {n} MB",
+            "findNext" to "Siguiente",
+            "findDepthMsg" to "¿Hasta cuándo buscar atrás? Hacia adelante siempre 24 horas. Más de un día atrás — solo canales con archivo.",
+            "findScanWarn" to "Las descripciones se buscan en todo el archivo de la guía por la red. Puede tardar varios minutos; se puede detener.",
+            "depth1" to "1 día",
+            "depth3" to "3 días",
+            "depthMax" to "Máximo",
+            "findScanMsg" to "Leyendo el archivo de la guía: {a} de {b} MB",
+            "stopWord" to "Detener",
+            "findErrBusy" to "La guía aún se está cargando. La búsqueda en descripciones será posible después.",
+            "findErrNet" to "No se pudo leer el archivo de la guía por la red.",
+            "findStopped" to "Búsqueda detenida. No se encontró nada en la parte leída.",
+            "loadMore" to "+ Cargar un día más",
+            "loadMoreHint" to "OK — añadir el día anterior de la guía",
+            "archStart" to "— inicio del archivo del canal: {n} días —",
+            "archStartHint" to "El archivo de este canal no llega más atrás",
+            "epgAlready" to "La guía ya se está cargando",
+            "wdays" to "dom,lun,mar,mié,jue,vie,sáb",
+            "archNoStart" to "El archivo de este programa no está disponible",
+            "archBroken" to "La transmisión del archivo se cortó. Inténtelo un poco más tarde",
+            "epgFresh" to "actualizada: hace {ago}, {n}",
+            "epgOld" to "desactualizada: hace {ago}, no se pudo renovar",
+            "epgRefreshing" to "actualizando… {p} MB; ahora: hace {ago}",
+            "epgLoadingP" to "cargando… {p} MB",
+            "agoMin" to "{n} min",
+            "agoHour" to "{n} h",
+            "plUpdated" to "actualizada a las {t}",
+            "plUpdating" to "copia guardada, actualizando…",
+            "favNoAdult" to "Los canales de grupos 18+ no se añaden a Favoritos"
         ),
         "ru" to mapOf(
             "welcomeTitle" to "Добро пожаловать в ShaGa IPTV Player",
@@ -476,7 +532,35 @@ object S {
             "atWord" to "в",
             "stEnded" to "Конец. Нажмите OK, чтобы посмотреть снова.",
             "playlistsRow" to "Плейлисты",
-            "epgLoadingMb" to "Загружаю программу передач… {n} МБ"
+            "epgLoadingMb" to "Загружаю программу передач… {n} МБ",
+            "findNext" to "Далее",
+            "findDepthMsg" to "Насколько далеко назад искать? Вперёд — всегда на сутки. Глубже суток — только каналы с архивом.",
+            "findScanWarn" to "Описания ищутся по всему файлу программы через сеть. Это может занять несколько минут; поиск можно остановить.",
+            "depth1" to "1 день",
+            "depth3" to "3 дня",
+            "depthMax" to "Максимум",
+            "findScanMsg" to "Читаю файл программы: {a} из {b} МБ",
+            "stopWord" to "Остановить",
+            "findErrBusy" to "Программа передач ещё загружается. Поиск в описаниях будет доступен после загрузки.",
+            "findErrNet" to "Не удалось прочитать файл программы через сеть.",
+            "findStopped" to "Поиск остановлен. В прочитанной части ничего не найдено.",
+            "loadMore" to "+ Загрузить ещё сутки",
+            "loadMoreHint" to "OK — добавить предыдущие сутки программы",
+            "archStart" to "— начало архива канала: {n} дн. —",
+            "archStartHint" to "Глубже архив этого канала не хранится",
+            "epgAlready" to "Программа передач уже загружается",
+            "wdays" to "вс,пн,вт,ср,чт,пт,сб",
+            "archNoStart" to "Архив этой передачи недоступен",
+            "archBroken" to "Поток архива прервался. Попробуйте чуть позже",
+            "epgFresh" to "актуальна: обновлена {ago}, {n}",
+            "epgOld" to "устарела: обновлена {ago}, обновить не удалось",
+            "epgRefreshing" to "обновляется… {p} МБ; сейчас: обновлена {ago}",
+            "epgLoadingP" to "загружается… {p} МБ",
+            "agoMin" to "{n} мин назад",
+            "agoHour" to "{n} ч назад",
+            "plUpdated" to "обновлён в {t}",
+            "plUpdating" to "сохранённая копия, обновляется…",
+            "favNoAdult" to "Каналы групп 18+ не добавляются в Избранное"
         )
     )
 
@@ -500,4 +584,19 @@ object S {
     }
 
     fun t(key: String): String = table[key] ?: EN[key] ?: key
+
+    // "5 channels" with the right word form (as Lang.count in LG) / «5 каналов» в нужной форме
+    fun count(n: Int): String = when (lang) {
+        "ru" -> {
+            val m10 = n % 10
+            val m100 = n % 100
+            n.toString() + " " + when {
+                m10 == 1 && m100 != 11 -> "канал"
+                m10 in 2..4 && (m100 < 12 || m100 > 14) -> "канала"
+                else -> "каналов"
+            }
+        }
+        "es" -> n.toString() + if (n == 1) " canal" else " canales"
+        else -> n.toString() + if (n == 1) " channel" else " channels"
+    }
 }

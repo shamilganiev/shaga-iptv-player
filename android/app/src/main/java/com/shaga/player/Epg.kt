@@ -142,40 +142,27 @@ object EpgText {
     fun short(d: String): String = if (d.length > SHORT) d.substring(0, SHORT - 3) + "..." else d
 }
 
-// The parser of one file. feed() takes the bytes as they come, finish() parses the tail.
-// Разборщик одного файла. feed() принимает байты по мере поступления, finish() разбирает хвост.
-class EpgParser(channels: List<Channel>, nowMs: Long, private val withPlaces: Boolean) {
-    private val from = nowMs - 24 * 3600_000L
-    private val to = nowMs + 24 * 3600_000L
-    private val wantId = HashMap<String, String>()     // tvg-id -> key / ключ
-    private val nameKey = HashMap<String, String>()    // norm(name) -> key / ключ
-    private val alias = HashMap<String, String>()      // id in the file -> key / id в файле -> ключ
-    private val cidPool = HashMap<String, String>()
-    val byKey = HashMap<String, ArrayList<Prog>>()
-    val stats = EpgStats()
+// Splits a byte stream of XMLTV into finished <channel> and <programme> elements; the tail waits
+// for the next piece. place = the byte place of the element in the file. The encoding is taken
+// from <?xml encoding="..."?>.
+// Делит поток байтов XMLTV на законченные элементы <channel> и <programme>; хвост ждёт
+// следующего куска. place = байтовое место элемента в файле. Кодировка — из <?xml encoding?>.
+class XmlSplitter(private val onElement: (isProg: Boolean, text: String, place: Long) -> Unit) {
     var charset: Charset = Charsets.UTF_8
         private set
-
+    var bytes = 0L
+        private set
     private var buf = ByteArray(1 shl 20)
     private var len = 0
     private var base = 0L                              // file place of buf[0] / место buf[0] в файле
     private var headerSeen = false
-
-    init {
-        for (ch in channels) {
-            val k = EpgText.key(ch)
-            if (ch.tvgId.isNotEmpty()) wantId[ch.tvgId] = k
-            nameKey[EpgText.norm(ch.name)] = k
-            if (ch.tvgName.isNotEmpty()) nameKey.putIfAbsent(EpgText.norm(ch.tvgName), k)
-        }
-    }
 
     fun feed(data: ByteArray, n: Int) {
         if (n <= 0) return
         if (len + n > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, len + n))
         System.arraycopy(data, 0, buf, len, n)
         len += n
-        stats.bytes += n
+        bytes += n
         if (!headerSeen && len >= 64) readHeader()
         process(false)
     }
@@ -183,15 +170,6 @@ class EpgParser(channels: List<Channel>, nowMs: Long, private val withPlaces: Bo
     fun finish() {
         if (!headerSeen) readHeader()
         process(true)
-        for (list in byKey.values) list.sortBy { it.s }
-    }
-
-    // A copy of what is parsed so far, sorted (shown while the file is still loading).
-    // Копия того, что уже разобрано, по порядку (показывается, пока файл ещё грузится).
-    fun snapshot(): Map<String, List<Prog>> {
-        val out = HashMap<String, List<Prog>>(byKey.size * 2)
-        for ((k, v) in byKey) out[k] = v.sortedBy { it.s }
-        return out
     }
 
     // <?xml version="1.0" encoding="windows-1251"?>
@@ -245,20 +223,21 @@ class EpgParser(channels: List<Channel>, nowMs: Long, private val withPlaces: Bo
                 continue
             }
             val closeTag = if (isProg) "</programme>" else "</channel>"
-            var end = indexOf(closeTag, i)
-            if (end >= 0) end += closeTag.length
-            if (end < 0 && isChan) {
-                // <channel id="x"/> without children / без вложенных элементов
-                val gt = indexOf(">", i)
-                if (gt > 0 && buf[gt - 1] == '/'.code.toByte()) end = gt + 1
+            var end = -1
+            // <channel id="x"/> without children ends at its own ">", not at the next </channel>.
+            // <channel id="x"/> без вложенных элементов кончается своим «>», а не следующим </channel>.
+            val gt = indexOf(">", i)
+            if (gt > 0 && buf[gt - 1] == '/'.code.toByte()) end = gt + 1
+            if (end < 0 && gt > 0) {
+                end = indexOf(closeTag, gt)
+                if (end >= 0) end += closeTag.length
             }
             if (end < 0) {
                 if (final) { pos = len; break }
                 pos = i
                 break
             }
-            val text = String(buf, i, end - i, charset)
-            if (isProg) handleProg(text, base + i) else handleChannel(text)
+            onElement(isProg, String(buf, i, end - i, charset), base + i)
             pos = end
         }
         if (pos > 0) {
@@ -266,6 +245,63 @@ class EpgParser(channels: List<Channel>, nowMs: Long, private val withPlaces: Bo
             len -= pos
             base += pos
         }
+    }
+}
+
+// The parser of one file. feed() takes the bytes as they come, finish() parses the tail.
+// depth: channel key -> days of archive; such channels keep the programmes from that depth
+// (up to 14 days) instead of 24 hours (SPEC 1.5.0). A short description is kept only for the
+// programme on air and the next one of each channel; the others have only a title, time and
+// the byte place.
+// Разборщик одного файла. feed() принимает байты по мере поступления, finish() разбирает хвост.
+// depth: ключ канала -> дни архива; у таких каналов хранятся передачи с этой глубины (до 14 дней)
+// вместо суток (SPEC 1.5.0). Краткое описание — только у передачи в эфире и следующей у каждого
+// канала; у остальных — только название, время и байтовое место.
+class EpgParser(channels: List<Channel>, private val nowMs: Long, private val withPlaces: Boolean, depth: Map<String, Int> = emptyMap()) {
+    private val from = nowMs - Epg.DAY
+    private val to = nowMs + Epg.DAY
+    private val descTo = nowMs + 6 * 3600_000L         // descriptions are read only near now / описания читаются только около «сейчас»
+    private val fromByKey = HashMap<String, Long>()
+    private val wantId = HashMap<String, String>()     // tvg-id -> key / ключ
+    private val nameKey = HashMap<String, String>()    // norm(name) -> key / ключ
+    private val alias = HashMap<String, String>()      // id in the file -> key / id в файле -> ключ
+    private val cidPool = HashMap<String, String>()
+    val byKey = HashMap<String, ArrayList<Prog>>()
+    val stats = EpgStats()
+    private val splitter = XmlSplitter { isProg, text, place -> if (isProg) handleProg(text, place) else handleChannel(text) }
+    val charset: Charset get() = splitter.charset
+
+    init {
+        for (ch in channels) {
+            val k = EpgText.key(ch)
+            if (ch.tvgId.isNotEmpty()) wantId[ch.tvgId] = k
+            // 1.5.0: tvg-name, when it is set, is the name for finding the channel in the guide.
+            // 1.5.0: tvg-name, если задан, — имя для поиска канала в программе по названию.
+            nameKey[EpgText.norm(ch.tvgName.ifEmpty { ch.name })] = k
+        }
+        for ((k, d) in depth) if (d > 1) fromByKey[k] = nowMs - minOf(d, 14) * Epg.DAY
+    }
+
+    fun feed(data: ByteArray, n: Int) {
+        splitter.feed(data, n)
+        stats.bytes = splitter.bytes
+    }
+
+    fun finish() {
+        splitter.finish()
+        stats.bytes = splitter.bytes
+        for ((k, list) in byKey) {
+            list.sortBy { it.s }
+            byKey[k] = Epg.keepNowNextDesc(list, nowMs)
+        }
+    }
+
+    // A copy of what is parsed so far, sorted (shown while the file is still loading).
+    // Копия того, что уже разобрано, по порядку (показывается, пока файл ещё грузится).
+    fun snapshot(): Map<String, List<Prog>> {
+        val out = HashMap<String, List<Prog>>(byKey.size * 2)
+        for ((k, v) in byKey) out[k] = v.sortedBy { it.s }
+        return out
     }
 
     private fun handleChannel(text: String) {
@@ -312,13 +348,13 @@ class EpgParser(channels: List<Channel>, nowMs: Long, private val withPlaces: Bo
             if (stats.badTime++ == 0) AppLog.w("EPG", "time not parsed: start=\"" + EpgText.attr(tag, "start") + "\"")
             return
         }
-        if (e <= from || s >= to) {
+        if (e <= (fromByKey[k] ?: from) || s >= to) {
             stats.outWindow++
             return
         }
         val body = text.substring(maxOf(0, gt))
         val title = EpgText.decode(EpgText.inner(body, "title") ?: "")
-        val desc = EpgText.short(EpgText.decode(EpgText.inner(body, "desc") ?: ""))
+        val desc = if (e > nowMs && s < descTo) EpgText.short(EpgText.decode(EpgText.inner(body, "desc") ?: "")) else ""
         val c = cidPool.getOrPut(cid) { cid }
         byKey.getOrPut(k) { ArrayList() }.add(Prog(s, e, title, desc, if (withPlaces) place else -1L, c))
         stats.kept++
@@ -330,11 +366,12 @@ class EpgResult(val byKey: Map<String, List<Prog>>, val stats: EpgStats, val gz:
 // The TV guide in memory, its copy on the device and the network.
 // Программа передач в памяти, её копия на устройстве и сеть.
 object Epg {
+    const val DAY = 24 * 3600_000L
     const val REFRESH_MS = 12 * 3600_000L      // update in the background / обновление в фоне
     const val MAX_AGE_MS = 24 * 3600_000L      // an older copy is not shown / старше не показывается
     private const val TIMEOUT_MS = 30 * 60_000L
     private const val PART_BYTES = 20L * 1024 * 1024
-    private const val COPY_VERSION = 1
+    private const val COPY_VERSION = 2
 
     @Volatile var byKey: Map<String, List<Prog>> = emptyMap()
     var url = ""
@@ -343,9 +380,58 @@ object Epg {
     var charset = "UTF-8"
     var ranges = true                         // the server gives pieces of the file / сервер отдаёт куски файла
     var channelsWith = 0
+    var fileSize = 0L                          // bytes of the file, for "N of M MB" / размер файла
+
+    // Full descriptions already read from the file: "cid|start" -> text.
+    // Полные описания, уже прочитанные из файла: "cid|начало" -> текст.
+    private val descCache = HashMap<String, String>()
 
     fun clear() {
-        byKey = emptyMap(); url = ""; loadedAt = 0L; gz = false; charset = "UTF-8"; ranges = true; channelsWith = 0
+        byKey = emptyMap(); url = ""; loadedAt = 0L; gz = false; charset = "UTF-8"; ranges = true; channelsWith = 0; fileSize = 0L
+        synchronized(descCache) { descCache.clear() }
+    }
+
+    // The description of a programme: what was read from the file, else the short one in memory.
+    // Описание передачи: прочитанное из файла, иначе краткое из памяти.
+    fun descOf(p: Prog): String = synchronized(descCache) { descCache[p.cid + "|" + p.s] } ?: p.d
+
+    fun hasDesc(p: Prog): Boolean = p.d.isNotEmpty() || synchronized(descCache) { descCache.containsKey(p.cid + "|" + p.s) }
+
+    fun putDesc(p: Prog, d: String) {
+        synchronized(descCache) {
+            if (descCache.size > 2000) descCache.clear()
+            descCache[p.cid + "|" + p.s] = d
+        }
+    }
+
+    // Only the programme on air and the next one keep the short description (memory of the TV).
+    // Краткое описание остаётся только у передачи в эфире и следующей (память ТВ).
+    fun keepNowNextDesc(list: List<Prog>, now: Long): ArrayList<Prog> {
+        var i = nowIndex(list, now)
+        if (i < 0) i = list.indexOfFirst { it.s > now }
+        val out = ArrayList<Prog>(list.size)
+        for ((j, p) in list.withIndex()) {
+            out.add(if (p.d.isEmpty() || (i >= 0 && (j == i || j == i + 1))) p else Prog(p.s, p.e, p.t, "", p.off, p.cid))
+        }
+        return out
+    }
+
+    // 1.5.0: the programmes of a channel that end after "from"; more = there are older ones.
+    // 1.5.0: передачи канала, которые кончаются после «from»; more = есть более старые.
+    class Range(val list: List<Prog>, val more: Boolean)
+
+    fun range(ch: Channel, from: Long): Range {
+        val all = list(ch)
+        val out = all.filter { it.e > from }
+        return Range(out, out.size < all.size)
+    }
+
+    // A channel of the file -> the key of a playlist channel (by the stored programmes).
+    // Канал файла -> ключ канала плейлиста (по сохранённым передачам).
+    fun cidKeys(): Map<String, String> {
+        val out = HashMap<String, String>()
+        for ((k, l) in byKey) { val c = l.firstOrNull()?.cid; if (c != null && c.isNotEmpty()) out.putIfAbsent(c, k) }
+        return out
     }
 
     fun list(ch: Channel): List<Prog> = byKey[EpgText.key(ch)] ?: emptyList()
@@ -397,6 +483,7 @@ object Epg {
         if (p.e <= p.s) 0f else ((nowMs - p.s).toFloat() / (p.e - p.s)).coerceIn(0f, 1f)
 
     fun set(r: EpgResult, from: String, at: Long) {
+        fileSize = r.size
         byKey = r.byKey
         url = from
         loadedAt = at
@@ -414,6 +501,7 @@ object Epg {
             out.writeInt(COPY_VERSION)
             out.writeUTF(url); out.writeLong(loadedAt); out.writeBoolean(gz); out.writeUTF(charset)
             val map = byKey
+            out.writeLong(fileSize)
             out.writeInt(map.size)
             for ((k, list) in map) {
                 out.writeUTF(k)
@@ -439,6 +527,7 @@ object Epg {
             val u = inp.readUTF()
             if (u != wantUrl) return false
             val at = inp.readLong(); val z = inp.readBoolean(); val cs = inp.readUTF()
+            val size = inp.readLong()
             val n = inp.readInt()
             val map = HashMap<String, List<Prog>>(n * 2)
             val pool = HashMap<String, String>()
@@ -455,6 +544,7 @@ object Epg {
                 map[k] = list
             }
             byKey = map; url = u; loadedAt = at; gz = z; charset = cs; channelsWith = map.size; ranges = !z
+            fileSize = size
         }
         return true
     }
@@ -488,7 +578,11 @@ object Epg {
 
     // Blocking: run it off the main thread. onPart gets what is parsed every 20 MB.
     // Блокирующий вызов: не в главном потоке. onPart получает разобранное каждые 20 МБ.
-    fun download(link: String, channels: List<Channel>, onPart: (Map<String, List<Prog>>, Long) -> Unit, stop: () -> Boolean): EpgResult {
+    // depth: channel key -> archive days (SPEC 1.5.0) / ключ канала -> дни архива
+    fun download(
+        link: String, channels: List<Channel>, depth: Map<String, Int>,
+        onPart: (Map<String, List<Prog>>, Long, Long) -> Unit, stop: () -> Boolean
+    ): EpgResult {
         val t0 = System.currentTimeMillis()
         val c = open(link, null)
         try {
@@ -503,7 +597,8 @@ object Epg {
             raw.reset()
             val gzip = link.substringBefore('?').lowercase().endsWith(".gz") || (b1 == 0x1f && b2 == 0x8b)
             val input: InputStream = if (gzip) GZIPInputStream(raw, 1 shl 16) else raw
-            val parser = EpgParser(channels, System.currentTimeMillis(), withPlaces = !gzip)
+            val total = c.getHeaderField("Content-Length")?.toLongOrNull() ?: 0L
+            val parser = EpgParser(channels, System.currentTimeMillis(), withPlaces = !gzip, depth = depth)
             val chunk = ByteArray(1 shl 18)
             var nextPart = PART_BYTES
             var first = true
@@ -523,7 +618,7 @@ object Epg {
                         nextPart += PART_BYTES
                         AppLog.i("EPG", "loading: " + (parser.stats.bytes shr 20) + " MB, " +
                             (System.currentTimeMillis() - t0) / 1000 + " s, kept " + parser.stats.kept)
-                        onPart(parser.snapshot(), parser.stats.bytes)
+                        onPart(parser.snapshot(), parser.stats.bytes, if (gzip) 0L else total)
                     }
                 }
             }
@@ -538,6 +633,75 @@ object Epg {
         } finally {
             c.disconnect()
         }
+    }
+
+    class ScanResult(val found: List<Pair<String, Prog>>, val total: Int, val stopped: Boolean, val error: String)
+
+    // 1.5.0: search in descriptions. Descriptions are not kept in memory, so the whole file is read
+    // again over the network. A piece with no match is skipped at once. lo: channel key -> the
+    // earliest end of a programme, ms. onProgress(MB read, MB total). stop() = stop now.
+    // 1.5.0: поиск в описаниях. Описаний в памяти нет, поэтому весь файл читается заново через
+    // сеть. Кусок без совпадений пропускается сразу. lo: ключ канала -> самое раннее окончание
+    // передачи, мс. onProgress(прочитано МБ, всего МБ). stop() = остановить.
+    fun scanDesc(rx: Regex, lo: Map<String, Long>, onProgress: (Long, Long) -> Unit, stop: () -> Boolean): ScanResult {
+        val cid = cidKeys()
+        val hi = System.currentTimeMillis() + DAY
+        val found = ArrayList<Pair<String, Prog>>()
+        var total = 0
+        var stopped = false
+        val splitter = XmlSplitter { isProg, text, place ->
+            if (isProg && rx.containsMatchIn(text)) {
+                val gt = text.indexOf('>')
+                val tag = text.substring(0, maxOf(0, gt))
+                val key = cid[EpgText.attr(tag, "channel")]
+                val from = if (key != null) lo[key] else null
+                if (key != null && from != null) {
+                    val body = text.substring(maxOf(0, gt))
+                    val d = EpgText.decode(EpgText.inner(body, "desc") ?: "")
+                    if (d.isNotEmpty() && rx.containsMatchIn(d)) {
+                        val st = EpgText.parseTime(EpgText.attr(tag, "start"))
+                        var en = EpgText.parseTime(EpgText.attr(tag, "stop"))
+                        if (en == 0L) en = st + 1800_000L
+                        if (st != 0L && en > from && st < hi) {
+                            total++
+                            if (found.size < 5000) {
+                                found.add(key to Prog(st, en, EpgText.decode(EpgText.inner(body, "title") ?: ""), EpgText.short(d), place, EpgText.attr(tag, "channel")))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var error = ""
+        try {
+            val c = open(url, null)
+            try {
+                if (c.responseCode !in 200..299) throw LoadError("http", c.responseCode)
+                val size = c.getHeaderField("Content-Length")?.toLongOrNull() ?: 0L
+                val raw = BufferedInputStream(c.inputStream, 1 shl 16)
+                val input: InputStream = if (gz) GZIPInputStream(raw, 1 shl 16) else raw
+                val chunk = ByteArray(1 shl 18)
+                var lastMb = -1L
+                input.use {
+                    while (true) {
+                        if (stop()) { stopped = true; break }
+                        val n = it.read(chunk)
+                        if (n < 0) break
+                        splitter.feed(chunk, n)
+                        val mb = splitter.bytes shr 20
+                        if (mb != lastMb) { lastMb = mb; onProgress(mb, if (gz) 0L else size shr 20) }
+                    }
+                }
+                if (!stopped) splitter.finish()
+            } finally {
+                c.disconnect()
+            }
+        } catch (e: LoadError) {
+            error = e.code + if (e.status > 0) " " + e.status else ""
+        } catch (e: Exception) {
+            error = e.javaClass.simpleName + ": " + (e.message ?: "")
+        }
+        return ScanResult(found, total, stopped, error)
     }
 
     // The full description: ~18 KB around the place of the programme by HTTP Range; the start,

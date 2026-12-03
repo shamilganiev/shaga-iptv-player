@@ -204,6 +204,9 @@ class PlayerEngine(context: Context, private val onState: (PlayState) -> Unit) {
     fun isFile(): Boolean =
         channel != null && started && !exo.isCurrentMediaItemLive && exo.isCurrentMediaItemSeekable && exo.duration != C.TIME_UNSET
 
+    // The picture has appeared at least once since play() / Картинка появлялась после play()
+    fun hasStarted(): Boolean = channel != null && started
+
     fun position(): Long = exo.currentPosition
 
     fun duration(): Long = if (exo.duration == C.TIME_UNSET) 0L else exo.duration

@@ -134,7 +134,12 @@ interface NavHost {
     // ownGroup = the list of the channel's own group is open / открыт список группы самого канала
     fun openChannelMenu(ch: Channel, ownGroup: Boolean)
     fun openGroupMenu(cat: Category)
-    fun programmes(ch: Channel): List<Prog>          // the guide of a channel / программа канала
+    // The guide rows of a channel from "from": programmes, and first a special row when there is
+    // one: s = MORE ("+ Load one more day") or s = HEAD ("— start of the channel archive —").
+    // Строки программы канала с «from»: передачи, а первой — особая строка, если она есть:
+    // s = MORE («+ Загрузить ещё сутки») или s = HEAD («— начало архива канала —»).
+    fun guideRows(ch: Channel, from: Long): List<Prog>
+    fun canWatch(ch: Channel, p: Prog): Boolean      // on air, or in the archive / в эфире или в архиве
     fun nowMs(): Long
     // OK on a programme: on air -> live, past -> archive, future -> description.
     // OK на передаче: идёт сейчас -> эфир, прошла -> архив, будущая -> описание.
@@ -174,6 +179,12 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     var guideCh: Channel? = null
         private set
     var guidePerPage = 8
+    private var guideFrom = 0L
+
+    companion object {
+        const val MORE = -1L
+        const val HEAD = -2L
+    }
 
     // true = the remote is used (the cursor is drawn); false = touch.
     // true = работают с пульта (курсор рисуется); false = пальцем.
@@ -348,38 +359,61 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     private fun openGuide() {
         val cat = shown ?: return
         val ch = cat.channels.getOrNull(chanSel) ?: return
-        val list = host.programmes(ch)
-        if (list.isEmpty()) return
+        val now = host.nowMs()
+        val from = now - Epg.DAY
+        val rows = host.guideRows(ch, from)
+        if (rows.isEmpty()) return
         val found = cat.progs?.getOrNull(chanSel)
-        var i = if (found != null) list.indexOfFirst { it.s == found.s } else -1
-        if (i < 0) i = Epg.nearIndex(list, host.nowMs())
-        guide = list
+        var i = if (found != null) rows.indexOfFirst { it.s == found.s } else -1
+        if (i < 0) {
+            // The last programme that has started (on air) / Последняя начавшаяся передача (в эфире)
+            i = rows.indexOfLast { it.s >= 0 && it.s <= now }
+            if (i < 0) i = rows.indexOfFirst { it.s >= 0 }
+        }
+        guide = rows
         guideCh = ch
+        guideFrom = from
         guideSel = maxOf(0, i)
         column = Pane.GUIDE
     }
 
+    // 1.5.0: one more day back; the cursor stands just above the former first programme.
+    // 1.5.0: ещё сутки назад; курсор встаёт прямо над прежней первой передачей.
+    private fun loadMore() {
+        val ch = guideCh ?: return
+        val keep = guide.firstOrNull { it.s >= 0 } ?: return
+        guideFrom -= Epg.DAY
+        val rows = host.guideRows(ch, guideFrom)
+        guide = rows
+        var i = rows.indexOfFirst { it.s == keep.s } - 1
+        if (i < 0 || rows[i].s < 0) i = minOf(rows.size - 1, i + 1)
+        guideSel = maxOf(0, i)
+    }
+
+    // 1.5.1: the list of programmes is not cyclic: Up stops at the first row (the "load one more
+    // day" row cannot be jumped over), Down at the last programme.
+    // 1.5.1: список передач не зациклен: вверх останавливается на первой строке (строку «Загрузить
+    // ещё сутки» не проскочить), вниз — на последней передаче.
     private fun guideKey(k: NavKey, repeat: Boolean) {
         val n = guide.size
         when (k) {
-            NavKey.UP, NavKey.DOWN -> {
-                if (n == 0) return
-                var i = guideSel + if (k == NavKey.UP) -1 else 1
-                if (i < 0 || i >= n) {
-                    if (repeat) return
-                    i = (i + n) % n
-                }
-                guideSel = i
-            }
+            NavKey.UP -> if (n > 0) guideSel = maxOf(0, guideSel - 1)
+            NavKey.DOWN -> if (n > 0) guideSel = minOf(n - 1, guideSel + 1)
             NavKey.PAGE_UP, NavKey.CH_UP -> if (n > 0) guideSel = (guideSel - guidePerPage).coerceIn(0, n - 1)
             NavKey.PAGE_DOWN, NavKey.CH_DOWN -> if (n > 0) guideSel = (guideSel + guidePerPage).coerceIn(0, n - 1)
             NavKey.LEFT -> column = Pane.CHANNELS
             NavKey.RIGHT -> {}
-            NavKey.OK -> if (!repeat) {
-                val ch = guideCh ?: return
-                val p = guide.getOrNull(guideSel) ?: return
-                host.programmeOk(ch, p)
-            }
+            NavKey.OK -> if (!repeat) guideOk()
+        }
+    }
+
+    private fun guideOk() {
+        val ch = guideCh ?: return
+        val p = guide.getOrNull(guideSel) ?: return
+        when (p.s) {
+            MORE -> loadMore()
+            HEAD -> {}
+            else -> host.programmeOk(ch, p)
         }
     }
 
@@ -387,9 +421,11 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     // Программа показывается в третьей колонке: для строки результата в ней найденная передача.
     fun refreshGuide() {
         val ch = guideCh ?: return
-        guide = host.programmes(ch)
+        val keep = guide.getOrNull(guideSel)?.s
+        guide = host.guideRows(ch, guideFrom)
         if (guide.isEmpty() && column == Pane.GUIDE) column = Pane.CHANNELS
-        guideSel = guideSel.coerceIn(0, maxOf(0, guide.size - 1))
+        val i = if (keep != null) guide.indexOfFirst { it.s == keep } else -1
+        guideSel = if (i >= 0) i else guideSel.coerceIn(0, maxOf(0, guide.size - 1))
     }
 
     // The channel and its row become "playing" without starting the live stream (archive).
@@ -518,13 +554,14 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
             host.programmeOk(ch, found)
             return
         }
-        if (sameChannel(playing, ch) && !playFailed) {
-            playCat = cat; playPos = chanSel
-            fullscreen = true
-            infoTick++
-        } else {
-            start(cat, chanSel)
-        }
+        // 1.5.0: the first OK opens full screen at once; OK on what is already playing — full screen
+        // without a restart.
+        // 1.5.0: первый OK сразу открывает полный экран; OK на том, что уже играет, — полный экран
+        // без перезапуска.
+        if (!sameChannel(playing, ch) || playFailed) start(cat, chanSel)
+        playCat = cat; playPos = chanSel
+        fullscreen = true
+        infoTick++
     }
 
     private fun start(cat: Category, pos: Int) {
@@ -545,6 +582,25 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
         val cat = playCat ?: return
         val n = cat.channels.size
         if (n == 0) return
+        // 1.5.1: in the results of a programme search — the next result that can be watched now
+        // (on air — live, past — the archive); future ones are skipped.
+        // 1.5.1: в результатах поиска передач — соседний результат, который можно смотреть сейчас
+        // (в эфире — эфир, прошедший — архив); будущие пропускаются.
+        val progs = cat.progs
+        if (progs != null) {
+            var pos = playPos
+            for (t in 0 until n) {
+                pos = ((pos + d) % n + n) % n
+                if (host.canWatch(cat.channels[pos], progs[pos])) {
+                    shown = cat
+                    chanSel = pos
+                    host.programmeOk(cat.channels[pos], progs[pos])
+                    infoTick++
+                    return
+                }
+            }
+            return
+        }
         val pos = ((playPos + d) % n + n) % n
         start(cat, pos)
         infoTick++
@@ -576,7 +632,7 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
                 Pane.GUIDE -> {
                     val ch = guideCh
                     val p = guide.getOrNull(guideSel)
-                    if (ch != null && p != null) host.openProgrammeMenu(ch, p, false)
+                    if (ch != null && p != null && p.s >= 0) host.openProgrammeMenu(ch, p, false)
                 }
             }
         }
@@ -712,7 +768,7 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
         keyMode = false
         column = Pane.GUIDE
         guideSel = i
-        if (hold) host.openProgrammeMenu(ch, p, false) else host.programmeOk(ch, p)
+        if (p.s < 0) { if (!hold) guideOk() } else if (hold) host.openProgrammeMenu(ch, p, false) else host.programmeOk(ch, p)
         host.navChanged()
     }
 

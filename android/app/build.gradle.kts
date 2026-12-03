@@ -15,9 +15,9 @@ android {
         applicationId = "com.shaga.player"
         minSdk = 24        // Android 7.0
         targetSdk = 36     // Android 16
-        // versionCode = MAJOR*10000 + MINOR*100 + PATCH  (0.5.0 -> 500)
-        versionCode = 500
-        versionName = "0.5.0"
+        // versionCode = MAJOR*10000 + MINOR*100 + PATCH  (0.6.0 -> 600)
+        versionCode = 600
+        versionName = "0.6.0"
     }
 
     // One fixed test key in the repository, so that every build from GitHub installs

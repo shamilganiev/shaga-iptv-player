@@ -106,6 +106,8 @@ class UiState {
     var archive by mutableStateOf<Prog?>(null)  // the programme played from the archive / передача из архива
     var posText by mutableStateOf("")      // position in full screen (archive, file) / позиция на полном экране
     var posFrac by mutableStateOf(-1f)
+    var playMsg by mutableStateOf("")       // a message instead of the usual error / сообщение вместо обычной ошибки
+    var needDesc: (Prog) -> Unit = {}      // read the description from the file / прочитать описание из файла
     var popup by mutableStateOf<Popup?>(null)
     var pin by mutableStateOf<PinPad?>(null)
     var settings by mutableStateOf<SettingsPage?>(null)
@@ -385,7 +387,7 @@ private fun MainScreen(
                     Modifier.statusBarsPadding().fillMaxWidth().height(videoHeight),
                     contentAlignment = Alignment.Center
                 ) {
-                    PlayStatus(ui.playState)
+                    PlayStatus(ui.playState, ui.playMsg)
                 }
             }
             Column(
@@ -638,25 +640,47 @@ private fun GuideList(
     val rowPx = with(LocalDensity.current) { Config.ROW_GUIDE_DP.dp.roundToPx() }
     KeepVisible(listState, sel, rowPx, list) {}
     val selNow = sel
-    LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
-        itemsIndexed(list) { i, p ->
-            val air = p.s <= now && now < p.e
-            val playingHere = channelPlays && (if (archive != null) archive.s == p.s else air)
-            val look = when {
-                i == selNow && cursor -> RowLook(Ui.Amber, Ui.Ink)
-                i == selNow -> RowLook(Ui.PlayOn, Ui.Text)
-                playingHere -> RowLook(Ui.PlayOff, Ui.Text)
-                else -> RowLook(Color.Transparent, if (p.e <= now) Ui.Muted else Ui.Text)
+    Column(Modifier.fillMaxWidth()) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().weight(1f)) {
+            itemsIndexed(list) { i, p ->
+                // Special rows: "+ Load one more day" and "— start of the channel archive —"
+                // Особые строки: «+ Загрузить ещё сутки» и «— начало архива канала —»
+                val special = p.s < 0
+                val air = !special && p.s <= now && now < p.e
+                val playingHere = !special && channelPlays && (if (archive != null) archive.s == p.s else air)
+                val look = when {
+                    i == selNow && cursor -> RowLook(Ui.Amber, Ui.Ink)
+                    i == selNow -> RowLook(Ui.PlayOn, Ui.Text)
+                    playingHere -> RowLook(Ui.PlayOff, Ui.Text)
+                    special -> RowLook(Color.Transparent, if (p.s == Nav.MORE) Ui.Amber else Ui.Muted)
+                    else -> RowLook(Color.Transparent, if (p.e <= now) Ui.Muted else Ui.Text)
+                }
+                ListRow(
+                    index = i, height = Config.ROW_GUIDE_DP.dp, background = look.bg,
+                    onTap = { onTap(it, false) }, onHold = { onTap(it, true) }
+                ) {
+                    Label(
+                        if (special) p.t else (if (air) "> " else "") + TimeText.dayPrefix(p.s, now) + TimeText.hm(p.s) + "  " + p.t,
+                        color = look.fg, size = 16, bold = air, maxLines = 1
+                    )
+                }
             }
-            ListRow(
-                index = i, height = Config.ROW_GUIDE_DP.dp, background = look.bg,
-                onTap = { onTap(it, false) }, onHold = { onTap(it, true) }
-            ) {
-                Label(
-                    (if (air) "> " else "") + TimeText.dayPrefix(p.s, now) + TimeText.hm(p.s) + "  " + p.t,
-                    color = look.fg, size = 16, bold = air, maxLines = 1
-                )
+        }
+        // Under the list: the time and title of the programme under the cursor (the description is
+        // in "Programme description"), or a hint for a special row.
+        // Под списком: время и название передачи под курсором (описание — в «Описание передачи»),
+        // или подсказка для особой строки.
+        val p = list.getOrNull(selNow)
+        if (p != null) {
+            val text = when (p.s) {
+                Nav.MORE -> S.t("loadMoreHint")
+                Nav.HEAD -> S.t("archStartHint")
+                else -> TimeText.dayPrefix(p.s, now) + TimeText.hm(p.s) + " – " + TimeText.hm(p.e) + "  " + p.t
             }
+            Label(
+                text, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                color = Ui.Muted, size = 15, maxLines = 2
+            )
         }
     }
 }
@@ -672,7 +696,7 @@ private fun NowNext(ch: Channel?, ui: UiState, isPlaying: Boolean) {
     val p = arch ?: Epg.now(ch, now)
     ColumnHeader(if (arch != null) S.t("archLabel") + ": " + arch.t else p?.t ?: ch.name)
     Column(Modifier.padding(horizontal = 12.dp)) {
-        if (isPlaying) PlayStatus(ui.playState)
+        if (isPlaying) PlayStatus(ui.playState, ui.playMsg)
         if (Epg.list(ch).isEmpty()) {
             val why = when (ui.epgState) {
                 "loading" -> if (ui.epgMb > 0) S.t("epgLoadingMb").replace("{n}", ui.epgMb.toString()) else S.t("epgLoading")
@@ -701,12 +725,19 @@ private fun NowNext(ch: Channel?, ui: UiState, isPlaying: Boolean) {
                 Spacer(Modifier.height(4.dp))
                 Bar(Epg.progress(p, now), false)
             }
-            if (p.d.isNotEmpty()) {
+            val desc = Epg.descOf(p)
+            if (desc.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                Label(p.d, color = Ui.Text, size = 15, maxLines = 7)
+                Label(desc, color = Ui.Text, size = 15, maxLines = 7)
+            } else if (p.off >= 0) {
+                val need = ui.needDesc
+                LaunchedEffect(p.cid, p.s) {
+                    delay(700)
+                    need(p)
+                }
             }
         }
-        val next = Epg.next(ch, if (p?.d?.isNotEmpty() == true) 4 else 8, now)
+        val next = Epg.next(ch, if (p != null && Epg.hasDesc(p)) 4 else 8, now)
         if (next.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             Label(S.t("epgNext"), color = Ui.Amber, size = 14, bold = true)
@@ -907,7 +938,7 @@ private fun VideoLayer(exo: Player, modifier: Modifier, swipes: Boolean, onTap: 
 // "Connecting…", "Loading…" (only when it lasts) or the error text.
 // «Подключение…», «Загрузка…» (только если это длится) или текст ошибки.
 @Composable
-private fun PlayStatus(state: PlayState, modifier: Modifier = Modifier) {
+private fun PlayStatus(state: PlayState, msg: String, modifier: Modifier = Modifier) {
     var lasting by remember { mutableStateOf(false) }
     LaunchedEffect(state) {
         lasting = false
@@ -920,7 +951,7 @@ private fun PlayStatus(state: PlayState, modifier: Modifier = Modifier) {
         .background(Ui.Shade, RoundedCornerShape(12.dp))
         .padding(horizontal = 18.dp, vertical = 10.dp)
     if (state == PlayState.ERROR) {
-        Label(S.t("stError"), modifier = box, color = Ui.Error, size = 17, align = TextAlign.Center)
+        Label(msg.ifEmpty { S.t("stError") }, modifier = box, color = Ui.Error, size = 17, align = TextAlign.Center)
     } else if (state == PlayState.ENDED) {
         Label(S.t("stEnded"), modifier = box, size = 17, align = TextAlign.Center)
     } else if (lasting && state == PlayState.STARTING) {
@@ -946,7 +977,7 @@ private fun FullscreenOverlay(ch: Channel, ui: UiState, infoTick: Int) {
     val arch = ui.archive
     val p = arch ?: Epg.now(ch, now)
     Box(Modifier.fillMaxSize()) {
-        PlayStatus(ui.playState, Modifier.align(Alignment.Center))
+        PlayStatus(ui.playState, ui.playMsg, Modifier.align(Alignment.Center))
         if (showInfo || ui.playState == PlayState.ENDED) {
             Column(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth()
@@ -981,49 +1012,5 @@ private fun FullscreenOverlay(ch: Channel, ui: UiState, infoTick: Int) {
                 }
             }
         }
-    }
-}
-
-// Times in the local time zone / Время в местном часовом поясе
-object TimeText {
-    private val HM = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
-    private val MDY = java.text.SimpleDateFormat("MM/dd/yyyy", java.util.Locale.US)
-
-    fun hm(ms: Long): String = synchronized(HM) { HM.format(java.util.Date(ms)) }
-
-    private fun dayIndex(ms: Long): Long {
-        val c = java.util.Calendar.getInstance()
-        c.timeInMillis = ms
-        return c.get(java.util.Calendar.YEAR) * 400L + c.get(java.util.Calendar.DAY_OF_YEAR)
-    }
-
-    // -1 yesterday, 0 today, 1 tomorrow (and further) / -1 вчера, 0 сегодня, 1 завтра
-    fun day(ms: Long, now: Long): Int {
-        val a = dayIndex(ms)
-        val b = dayIndex(now)
-        return if (a < b) -1 else if (a > b) 1 else 0
-    }
-
-    // "yesterday " / "tomorrow " / "" in the guide / «вчера » / «завтра » / "" в программе канала
-    fun dayPrefix(ms: Long, now: Long): String = when (day(ms, now)) {
-        -1 -> S.t("yesterday") + " "
-        1 -> S.t("tomorrow") + " "
-        else -> ""
-    }
-
-    // "Yesterday: 11/14/2026 at 13:45" for search results / для результатов поиска
-    fun when_(ms: Long, now: Long): String {
-        val w = S.t(when (day(ms, now)) { -1 -> "dayYesterday"; 1 -> "dayTomorrow"; else -> "dayToday" })
-        return w + ": " + synchronized(MDY) { MDY.format(java.util.Date(ms)) } + " " + S.t("atWord") + " " + hm(ms)
-    }
-
-    // 1:05:07 or 5:07 / 1:05:07 или 5:07
-    fun clock(ms: Long): String {
-        val t = maxOf(0L, ms / 1000)
-        val h = t / 3600
-        val m = (t % 3600) / 60
-        val sec = t % 60
-        return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, sec)
-        else String.format(java.util.Locale.US, "%d:%02d", m, sec)
     }
 }

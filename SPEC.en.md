@@ -1,7 +1,7 @@
 # ShaGa IPTV Player — shared specification (Roku + LG webOS + Android)
 
 The single source of rules for all three apps. Any change of behaviour goes here first, then into the code of the platforms.
-State as of 18 November 2026: **Roku 1.5.1**, **LG 1.5.1** (one version number), **Android 0.5.0** (catching up; see section 11).
+State as of 18 November 2026: **Roku 1.5.1**, **LG 1.5.1** (one version number), **Android 0.6.0** (the 1.5.1 rules are ported, being checked on a TV; then the common number; see section 11).
 Marks: **[Roku]** / **[LG]** / **[Android]** — concerns one platform; **❓** — open question (section 12).
 Two versions of this document: `SPEC.md` — Russian, the main one; `SPEC.en.md` — English translation. They are changed together; if they differ, the Russian one is right.
 
@@ -111,7 +111,7 @@ Two versions of this document: `SPEC.md` — Russian, the main one; `SPEC.en.md`
 
 **[LG]** done: gzip (by `.gz` and the bytes 1F 8B), encoding from `<?xml encoding>` (including windows-1251).
 **[Roku]** done in 1.2.0: the EpgService (Task) keeps the guide and answers the scene (programme on air for all channels every minute; current + next for one channel); reading in 4 MB pieces via HTTP Range, otherwise via a file in `cachefs:`; download timeout 30 min. **Roku limits:** a gzip file is not supported → a clear error; no windows-1251. Column 3 = the playing channel, otherwise the focused one. Manual refresh — the "TV guide" row in Settings.
-**[Android]** TV guide since 0.5.0 (window −24…+24 h, copy `epg.bin`, gzip, encodings); the 1.5.0 rules (keeping by archive depth, descriptions on request) are not there yet.
+**[Android]** TV guide since 0.5.0, the 1.5.0 rules since 0.6.0 (keeping by archive depth, descriptions on request); copy `epg.bin`, gzip, encodings from `<?xml encoding>`; loaded 1.5 s after the picture appears.
 
 ## 10. Log
 - The first line — name and version. Access keys never get into the log or onto the screen.
@@ -122,8 +122,8 @@ Two versions of this document: `SPEC.md` — Russian, the main one; `SPEC.en.md`
 ## 11. One platform only
 - **[Roku]** `rsg_version=1.3`, Roku OS 15.1+, memory monitor, `AppLaunchComplete`, deep link (`contentId` = tvg-id or name, only shown groups), the auto-play rule, `*` not during video, package ≤ 4 MB.
 - **[LG]** red key — context menu (instead of `*`; does nothing in full screen yet), yellow — Favorites, blue — Settings; engine choice (built-in webOS by default / hls.js 1.7.3), Magic Remote (pointer and wheel), colour keys, number input, `screenSaverProperties`, Back on the start screen by LG rules, Full HD 1280×720, font ≥ 20 px.
-- **[Android]** (from `android/README.md`, version 0.5.0): one app for Android TV / Google TV (remote) and phones/tablets (touch); Kotlin + Compose, Media3 (ExoPlayer) player, Android 7.0+ (API 24), target API 36; the APK is built in GitHub Actions (`shaga-iptv-player-<version>-android`). Context menu — long OK or long press; OK acts on release (to tell a long press). Channel number with digits (up to 4 digits, 1.6 s pause or OK). Phone in full screen: swipe up — next channel, down — previous. Own dialogs (menus, questions, PIN keypad); link and search input — the system dialog (on-screen keyboard). Log — `adb logcat -s ShaGa`, tags as on Roku. Playlist copies — `pl_<id>.m3u` files.
-- **[Android] is catching up with Roku and LG:** versions `0.x.y` until parity. Done: main screen and playback, channel search (with masks), Favorites, context menu, language, Settings, group modes, 18+ mark, PIN and master code, up to 5 playlists, autoplay, the 1.4.1 behaviour (OK folds, "where it plays", back to the playing row); 0.5.0 — TV guide, programme and description search, archive, files (VOD). Not yet: the 1.5.0 rules ("Load one more day", search depth, archive watch, next archive programme, first OK — full screen at once, 18+ group channels outside "All channels" / "Favorites") and 1.5.1.
+- **[Android]** (from `android/README.md`, version 0.6.0): one app for Android TV / Google TV (remote) and phones/tablets (touch); Kotlin + Compose, Media3 (ExoPlayer) player, Android 7.0+ (API 24), target API 36; the APK is built in GitHub Actions (`shaga-iptv-player-<version>-android`). Context menu — long OK or long press; OK acts on release (to tell a long press). Channel number with digits (up to 4 digits, 1.6 s pause or OK). Phone in full screen: swipe up — next channel, down — previous. Own dialogs (menus, questions, PIN keypad); link and search input — the system dialog (on-screen keyboard). Log — `adb logcat -s ShaGa`, tags as on Roku. Playlist copies — `pl_<id>.m3u` files.
+- **[Android] is catching up with Roku and LG:** versions `0.x.y` until parity. Done: main screen and playback, channel search (with masks), Favorites, context menu, language, Settings, group modes, 18+ mark, PIN and master code, up to 5 playlists, autoplay, the 1.4.1 behaviour (OK folds, "where it plays", back to the playing row); 0.5.0 — TV guide, programme and description search, archive, files (VOD); 0.6.0 — the 1.5.0 and 1.5.1 rules. Our windows act on OK when the key is released (otherwise the release after "Close the app" went to the TV home screen and started the app again); exit is `finishAndRemoveTask`. After the check on a TV, Android moves to the common version number.
 
 ## 12. Open questions
 All earlier questions are settled (PIN reset, error at start, playlist name — in Settings, the name, the version rule, PIN hash, Roku EPG: plain UTF-8 + Range).

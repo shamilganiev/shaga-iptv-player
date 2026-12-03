@@ -57,22 +57,42 @@ class MainActivity : ComponentActivity(), NavHost {
     private var searchKind = 0
     private var searchQuery = ""
     private var searchCat: Category? = null
+    private var searchDays = 1
 
     // The archive being played: channel, programme, link rules, own clock (SPEC: the position of
     // shift streams goes by the clock, so it is counted here).
     // Играющий архив: канал, передача, правила ссылки, свои часы (SPEC: позиция shift-потоков
     // идёт по часам, поэтому считается здесь).
-    private class ArchSession(val ch: Channel, val prog: Prog, val info: ArchInfo) {
+    private class ArchSession(val ch: Channel, var prog: Prog, val info: ArchInfo) {
         var startSec = 0L               // the moment the stream starts from / момент, с которого идёт поток
         var since = 0L                  // when the picture appeared, ms (0 = not yet) / когда пошла картинка
+        var played = false              // the picture has appeared at least once / картинка появлялась
     }
     private var arch: ArchSession? = null
+    private var pendingSeek = -1L        // 1.5.1: the archive place the presses add up to, s / куда копятся нажатия
+    private val seekNow = Runnable { applySeek() }
+
+    // 1.5.0 / 1.5.1: looking after the stream: restart on an error, on the end of a live stream or
+    // after 25 s of buffering, up to 3 times in a row; the count is reset after 2 minutes of
+    // normal play. Only a stream that has shown the picture is restarted.
+    // 1.5.0 / 1.5.1: присмотр за потоком: перезапуск при ошибке, конце эфира или буферизации
+    // дольше 25 с, до 3 раз подряд; счёт сбрасывается после 2 минут нормального показа.
+    // Перезапускается только поток, который уже показывал картинку.
+    private var restarts = 0
+    private var lastRestart = 0L
+    private var okSince = 0L             // normal play since / нормальный показ с
+    private var bufSince = 0L            // buffering since / буферизация с
+    private var livePlayed = false       // this live channel has shown the picture / этот канал показывал картинку
+    private var liveIsFile = false       // the stream is a file (VOD): no restarts / поток — файл (VOD): без перезапусков
+    private val descWanted = HashSet<String>()   // descriptions being read / описания, которые читаются
 
     // The TV guide: the link, the load in progress / Программа передач: ссылка, текущая загрузка
     private var epgLink = ""
     private var epgSeq = 0
     private var epgWanted = false        // load after the video starts / загрузить после старта видео
-    private var epgForce = false
+    private var epgLoading = false       // a download is going on / идёт загрузка
+    private var epgTotalMb = 0L
+    private var plFreshAt = 0L           // the playlist was loaded from the network at / плейлист загружен из сети в
     private val epgNow = Runnable { loadEpg() }
     private val minuteTick = object : Runnable {
         override fun run() {
@@ -82,6 +102,7 @@ class MainActivity : ComponentActivity(), NavHost {
     }
     private val posTick = object : Runnable {
         override fun run() {
+            watchTick()
             updatePosition()
             handler.postDelayed(this, 1_000L)
         }
@@ -89,6 +110,7 @@ class MainActivity : ComponentActivity(), NavHost {
 
     private var okDown = false       // OK is being held (pressed in our window) / OK удерживается (нажат в нашем окне)
     private var okLong = false       // the long press has already worked / долгое нажатие уже сработало
+    private var winOkDown = false    // OK was pressed in our window / OK нажат в нашем окне
     private var settingsPinOk = false // the PIN was entered once in this visit of Settings / PIN введён в этот заход в Настройки
 
     // Background update of the playlist after the start of the video.
@@ -145,6 +167,12 @@ class MainActivity : ComponentActivity(), NavHost {
         } else {
             openSaved(saved, startup = true)
         }
+
+        // 1.5.0: the description of the programme on air, if it is not in memory, is read from the
+        // file when the cursor has stood 0.7 s (the screen asks), and stays in memory.
+        // 1.5.0: описание передачи в эфире, если его нет в памяти, читается из файла, когда курсор
+        // постоял 0,7 с (просит экран), и остаётся в памяти.
+        ui.needDesc = { p -> readDesc(p) }
 
         setContent {
             AppRoot(
@@ -217,17 +245,35 @@ class MainActivity : ComponentActivity(), NavHost {
         }
         val k = navKey(code)
 
-        // Our windows: keys work when pressed / Наши окна: кнопки срабатывают при нажатии
+        // Our windows: arrows and digits work when pressed, OK when it is released. Otherwise the
+        // release of OK would go to the next window: after "Close the app" — to the TV home screen,
+        // which started the app again.
+        // Наши окна: стрелки и цифры срабатывают при нажатии, OK — при отпускании. Иначе
+        // отпускание OK доставалось бы следующему окну: после «Закрыть приложение» — главному
+        // экрану ТВ, и тот снова запускал приложение.
         val pin = ui.pin
         val popup = ui.popup
         val settings = ui.settings
         if (pin != null || popup != null || settings != null) {
             if (digit < 0 && k == null) return super.dispatchKeyEvent(event)
             okDown = false
+            if (k == NavKey.OK) {
+                if (first) {
+                    winOkDown = true
+                } else if (up && winOkDown) {
+                    winOkDown = false
+                    when {
+                        pin != null -> { pin.press(pin.sel); refresh() }
+                        popup != null -> pickPopup(popup)
+                        settings != null -> settingsOk(settings)
+                    }
+                }
+                return true
+            }
             if (!down) return true
             when {
                 pin != null -> pinKey(pin, k, digit, first)
-                popup != null -> if (k != null) popupKey(popup, k, first)
+                popup != null -> if (k != null) popupKey(popup, k)
                 settings != null -> if (k != null) settingsKey(settings, k, event.repeatCount > 0, first)
             }
             return true
@@ -338,11 +384,10 @@ class MainActivity : ComponentActivity(), NavHost {
         p.onPick(p.sel)
     }
 
-    private fun popupKey(p: Popup, k: NavKey, first: Boolean) {
+    private fun popupKey(p: Popup, k: NavKey) {
         when (k) {
             NavKey.UP -> p.move(-1)
             NavKey.DOWN -> p.move(1)
-            NavKey.OK -> if (first) { pickPopup(p); return }
             else -> {}
         }
         refresh()
@@ -377,7 +422,6 @@ class MainActivity : ComponentActivity(), NavHost {
                 NavKey.DOWN -> p.move(0, 1)
                 NavKey.LEFT -> p.move(-1, 0)
                 NavKey.RIGHT -> p.move(1, 0)
-                NavKey.OK -> if (first) p.press(p.sel)
                 else -> {}
             }
         }
@@ -506,12 +550,13 @@ class MainActivity : ComponentActivity(), NavHost {
         if (on) apply() else guardWeaker(true, false, apply)
     }
 
-    // After any change of protection: favourites are checked, the rows rebuilt, a channel that
+    // After any change of protection: the rows rebuilt, a channel that
     // can no longer be watched stops, the Settings page is redrawn.
-    // После любого изменения защиты: избранное сверяется, строки пересобираются, канал, который
+    // После любого изменения защиты: строки пересобираются, канал, который
     // больше нельзя смотреть, останавливается, страница Настроек перерисовывается.
     private fun afterProtectionChange() {
-        purgeFavorites()
+        // 1.5.0: channels of 18+ groups stay in the saved favourites but are not shown (Catalog).
+        // 1.5.0: каналы групп 18+ остаются в сохранённом избранном, но не показываются (Catalog).
         val p = nav.playing
         if (p != null && !Protection.viewable(p.group)) {
             AppLog.i("PLAY", "stopped: the group is closed now")
@@ -519,20 +564,6 @@ class MainActivity : ComponentActivity(), NavHost {
         }
         rebuildRows(reset = false)
         updateSettingsPage()
-    }
-
-    // Channels of groups with the 18+ mark never stay in the favourites (SPEC, section 7).
-    // Каналы групп с отметкой 18+ в избранном не остаются (SPEC, раздел 7).
-    private fun purgeFavorites() {
-        val adult = Catalog.adultNames(playlist)
-        if (adult.isEmpty()) return
-        val before = Storage.favorites.size
-        Storage.favorites.removeAll { it in adult }
-        val removed = before - Storage.favorites.size
-        if (removed > 0) {
-            Storage.save(this)
-            AppLog.i("UI", "favourites: $removed removed (18+ groups)")
-        }
     }
 
     override fun openLockedGroup(cat: Category) {
@@ -624,6 +655,7 @@ class MainActivity : ComponentActivity(), NavHost {
     // последний канал запоминается.
     override fun startChannel(ch: Channel) {
         endArchive()
+        resetWatch()
         engine.play(ch)
         val open = Protection.openGroup
         if (open != null && ch.group != open) {
@@ -640,11 +672,50 @@ class MainActivity : ComponentActivity(), NavHost {
 
     override fun stopChannel() {
         endArchive()
+        resetWatch()
         engine.stop()
         Protection.touch(System.currentTimeMillis())
     }
 
+    private fun resetWatch() {
+        restarts = 0; lastRestart = 0L; okSince = 0L; bufSince = 0L
+        livePlayed = false; liveIsFile = false
+        ui.playMsg = ""
+    }
+
     private fun onPlayState(state: PlayState) {
+        val now = System.currentTimeMillis()
+        when (state) {
+            PlayState.PLAYING -> {
+                bufSince = 0L
+                if (okSince == 0L) okSince = now
+                ui.playMsg = ""
+                val a = arch
+                if (a != null) {
+                    a.played = true
+                } else {
+                    livePlayed = true
+                    liveIsFile = engine.isFile()
+                }
+            }
+            PlayState.BUFFERING -> {
+                if (bufSince == 0L) bufSince = now
+                okSince = 0L
+            }
+            PlayState.STARTING -> { bufSince = 0L; okSince = 0L }
+            PlayState.ERROR -> {
+                bufSince = 0L; okSince = 0L
+                if (streamTrouble("error")) return
+            }
+            PlayState.ENDED -> {
+                bufSince = 0L; okSince = 0L
+                if (arch != null) {
+                    archiveEnded()
+                    return
+                }
+            }
+            PlayState.IDLE -> { bufSince = 0L; okSince = 0L }
+        }
         ui.playState = state
         nav.playFailed = state == PlayState.ERROR
         // The playlist is updated in the background once the picture has appeared.
@@ -665,7 +736,6 @@ class MainActivity : ComponentActivity(), NavHost {
 
     override fun nowMs(): Long = System.currentTimeMillis()
 
-    override fun programmes(ch: Channel): List<Prog> = Epg.list(ch)
 
     // ---------- the TV guide / программа передач ----------
 
@@ -739,20 +809,37 @@ class MainActivity : ComponentActivity(), NavHost {
         if (!hadOld) ui.epgState = "loading"
         AppLog.i("EPG", "load " + Mask.url(link) + (if (hadOld) " (update, the old guide stays)" else ""))
         val channels = pl.channels
+        // 1.5.0: channels with an archive keep the guide as deep as their archive (up to 14 days).
+        // 1.5.0: каналы с архивом хранят программу на глубину своего архива (до 14 дней).
+        val depth = HashMap<String, Int>()
+        for (ch in channels) {
+            val info = archInfo(ch) ?: continue
+            val k = EpgText.key(ch)
+            if ((depth[k] ?: 0) < info.d) depth[k] = info.d
+        }
+        epgLoading = true
+        epgTotalMb = 0L
         scope.launch {
             var result: EpgResult? = null
             var error = ""
             withContext(Dispatchers.IO) {
                 try {
-                    result = Epg.download(link, channels, { part, bytes ->
+                    result = Epg.download(link, channels, depth, { part, bytes, total ->
                         // The first load shows what is parsed every 20 MB / Первая загрузка показывает разобранное каждые 20 МБ
                         if (!hadOld) handler.post {
                             if (seq == epgSeq) {
                                 Epg.byKey = part
                                 ui.epgMb = bytes shr 20
+                                epgTotalMb = total shr 20
                                 epgChanged()
                             }
-                        } else handler.post { if (seq == epgSeq) ui.epgMb = bytes shr 20 }
+                        } else handler.post {
+                            if (seq == epgSeq) {
+                                ui.epgMb = bytes shr 20
+                                epgTotalMb = total shr 20
+                                updateSettingsPage()
+                            }
+                        }
                     }, { seq != epgSeq || isFinishing })
                 } catch (e: LoadError) {
                     error = e.code + if (e.status > 0) " " + e.status else ""
@@ -770,6 +857,7 @@ class MainActivity : ComponentActivity(), NavHost {
                 }
             }
             if (seq != epgSeq || isFinishing) return@launch
+            epgLoading = false
             if (result != null) {
                 ui.epgState = "ready"
                 AppLog.i("EPG", "ready: " + Epg.channelsWith + " channels with a guide out of " + channels.size)
@@ -799,15 +887,154 @@ class MainActivity : ComponentActivity(), NavHost {
     // future -> description.
     // OK на передаче: идёт сейчас -> эфир (второй OK -> полный экран), прошла -> архив,
     // будущая -> описание.
+    // Every second: 25 s of buffering is trouble; after 2 minutes of normal play the count of
+    // restarts is reset; the labels of a shift archive follow the programmes.
+    // Каждую секунду: 25 с буферизации — неполадка; после 2 минут нормального показа счёт
+    // перезапусков сбрасывается; подписи shift-архива идут за передачами.
+    private fun watchTick() {
+        val now = System.currentTimeMillis()
+        if (bufSince > 0 && now - bufSince > 25_000L) {
+            bufSince = 0L
+            streamTrouble("buffering 25 s")
+        }
+        if (okSince > 0 && now - okSince > 120_000L && restarts > 0) {
+            AppLog.i("PLAY", "watch: 2 minutes of normal play, restarts reset")
+            restarts = 0
+        }
+        val a = arch
+        if (a != null && a.played && pendingSeek < 0 && archPos(a) * 1000 >= a.prog.e + 15_000L) {
+            // The stream goes on by itself (shift): only the labels change.
+            // Поток идёт сам (shift): меняются только подписи.
+            val next = nextProg(a)
+            if (next != null) {
+                a.prog = next
+                ui.archive = next
+                AppLog.i("PLAY", "archive: the next programme " + TimeText.hm(next.s) + " (the stream goes on)")
+            }
+        }
+    }
+
+    // Restart the stream if it may be restarted. true = handled (the state is not shown).
+    // Перезапустить поток, если можно. true = обработано (состояние не показывается).
+    private fun streamTrouble(why: String): Boolean {
+        val now = System.currentTimeMillis()
+        // An error and the end of the stream come in a pair: the second restart within 3 s is not made.
+        // Ошибка и конец потока приходят парой: второй перезапуск в течение 3 с не делается.
+        if (lastRestart > 0 && now - lastRestart < 3_000L) return true
+        val a = arch
+        if (a != null) {
+            if (!a.played) {
+                AppLog.w("PLAY", "archive: never started ($why)")
+                engine.stop()
+                ui.playMsg = S.t("archNoStart")
+                showState(PlayState.ERROR)
+                return true
+            }
+            if (archPos(a) * 1000 >= a.prog.e) {
+                archiveEnded()
+                return true
+            }
+            if (restarts < 3) {
+                restarts++
+                lastRestart = now
+                AppLog.w("PLAY", "watch: archive $why, restart $restarts of 3 from " + TimeText.hm(archPos(a) * 1000))
+                playArchiveAt(a, archPos(a))
+                return true
+            }
+            AppLog.e("PLAY", "watch: archive broke off after 3 restarts")
+            engine.stop()
+            ui.playMsg = S.t("archBroken")
+            showState(PlayState.ERROR)
+            return true
+        }
+        val ch = nav.playing ?: return false
+        if (!livePlayed || liveIsFile || restarts >= 3) {
+            if (restarts >= 3) AppLog.e("PLAY", "watch: the channel broke off after 3 restarts")
+            return false
+        }
+        restarts++
+        lastRestart = now
+        AppLog.w("PLAY", "watch: live $why, restart $restarts of 3")
+        engine.play(ch)
+        return true
+    }
+
+    private fun showState(state: PlayState) {
+        ui.playState = state
+        nav.playFailed = state == PlayState.ERROR
+    }
+
+    // The programme after the archive one / Передача после архивной
+    private fun nextProg(a: ArchSession): Prog? =
+        Epg.list(a.ch).firstOrNull { it.s >= a.prog.e - 1000L && it.s > a.prog.s }
+
+    // 1.5.0: the archive programme has ended: the next one from the archive, or live if it is on
+    // air now; nothing after it — "The end".
+    // 1.5.0: передача архива закончилась: следующая из архива или эфир, если она идёт сейчас;
+    // после неё ничего — «Конец».
+    private fun archiveEnded() {
+        val a = arch ?: return
+        val now = System.currentTimeMillis()
+        val next = nextProg(a)
+        when {
+            next == null || next.s > now -> {
+                AppLog.i("PLAY", "archive: ended")
+                showState(PlayState.ENDED)
+            }
+            next.e > now -> {
+                AppLog.i("PLAY", "archive: ended, the next programme is on air — live")
+                endArchive()
+                resetWatch()
+                engine.play(a.ch)
+            }
+            else -> {
+                AppLog.i("PLAY", "archive: ended, the next programme " + TimeText.hm(next.s))
+                a.prog = next
+                a.played = false
+                ui.archive = next
+                playArchiveAt(a, next.s / 1000)
+            }
+        }
+        nav.showInfo()
+    }
+
+    // OK on a programme: on air -> live, past -> archive (both full screen at once, 1.5.0),
+    // future -> description.
+    // OK на передаче: в эфире -> эфир, прошла -> архив (оба сразу на весь экран, 1.5.0),
+    // будущая -> описание.
     override fun programmeOk(ch: Channel, p: Prog) {
         val now = System.currentTimeMillis()
         when {
             p.s > now -> showDescription(ch, p)
             p.e > now -> {
                 if (arch == null && sameChannel(nav.playing, ch) && !nav.playFailed) nav.markPlaying(full = true)
-                else nav.startSelected(full = false)
+                else nav.startSelected(full = true)
             }
             else -> startArchive(ch, p)
+        }
+    }
+
+    // On air or in the archive / В эфире или в архиве
+    override fun canWatch(ch: Channel, p: Prog): Boolean {
+        val now = System.currentTimeMillis()
+        if (p.s > now) return false
+        if (p.e > now) return true
+        return Catchup.covers(archInfo(ch), p.s / 1000, now / 1000)
+    }
+
+    // The guide of a channel from "from" (SPEC 1.5.0 / 1.5.1): "+ Load one more day" while the
+    // archive of the channel goes deeper, then "— start of the channel archive —".
+    // Программа канала с «from» (SPEC 1.5.0 / 1.5.1): «+ Загрузить ещё сутки», пока архив канала
+    // глубже, затем «— начало архива канала —».
+    override fun guideRows(ch: Channel, from: Long): List<Prog> {
+        val r = Epg.range(ch, from)
+        if (r.list.isEmpty()) return Epg.list(ch)
+        val info = archInfo(ch) ?: return r.list
+        val depthFrom = System.currentTimeMillis() - minOf(info.d, 14) * Epg.DAY
+        return if (r.more && from > depthFrom + 60_000L) {
+            listOf(Prog(Nav.MORE, Nav.MORE, S.t("loadMore"), "", -1L, "")) + r.list
+        } else {
+            listOf(Prog(Nav.HEAD, Nav.HEAD, S.t("archStart").replace("{n}", info.d.toString()), "", -1L, "")) + r.list
         }
     }
 
@@ -843,15 +1070,19 @@ class MainActivity : ComponentActivity(), NavHost {
             Protection.close()
             handler.post { rebuildRows(reset = false) }
         }
+        resetWatch()
         val s = ArchSession(ch, p, info)
         arch = s
         ui.archive = p
         AppLog.i("PLAY", "archive: type " + info.t + ", programme " + TimeText.hm(p.s) + "-" + TimeText.hm(p.e))
         playArchiveAt(s, p.s / 1000)
-        nav.markPlaying(full = false)
+        // The archive is not remembered as the last channel / Архив последним каналом не запоминается
+        nav.markPlaying(full = true)
     }
 
     private fun playArchiveAt(s: ArchSession, startSec: Long) {
+        handler.removeCallbacks(seekNow)
+        pendingSeek = -1L
         s.startSec = startSec
         s.since = 0L
         val url = Catchup.url(s.ch.url, s.info, startSec, s.prog.e / 1000, System.currentTimeMillis() / 1000)
@@ -859,6 +1090,8 @@ class MainActivity : ComponentActivity(), NavHost {
     }
 
     private fun endArchive() {
+        handler.removeCallbacks(seekNow)
+        pendingSeek = -1L
         if (arch != null) {
             arch = null
             ui.archive = null
@@ -879,10 +1112,13 @@ class MainActivity : ComponentActivity(), NavHost {
     private fun seekBy(d: Int, archStep: Long, fileStep: Long) {
         val a = arch
         if (a != null) {
+            // 1.5.1: the presses add up; the stream is restarted once, 0.9 s after the last one.
+            // 1.5.1: нажатия копятся; поток перезапускается один раз через 0,9 с после последнего.
             val nowSec = System.currentTimeMillis() / 1000
-            val to = (archPos(a) + d * archStep).coerceIn(a.prog.s / 1000, maxOf(a.prog.s / 1000, minOf(a.prog.e / 1000, nowSec - 30)))
-            AppLog.i("PLAY", "archive: seek to " + TimeText.hm(to * 1000))
-            playArchiveAt(a, to)
+            val base = if (pendingSeek >= 0) pendingSeek else archPos(a)
+            pendingSeek = (base + d * archStep).coerceIn(a.prog.s / 1000, maxOf(a.prog.s / 1000, minOf(a.prog.e / 1000, nowSec - 30)))
+            handler.removeCallbacks(seekNow)
+            handler.postDelayed(seekNow, 900L)
             nav.showInfo()
             updatePosition()
             return
@@ -894,6 +1130,16 @@ class MainActivity : ComponentActivity(), NavHost {
         }
     }
 
+    private fun applySeek() {
+        val a = arch ?: return
+        val to = pendingSeek
+        if (to < 0) return
+        AppLog.i("PLAY", "archive: seek to " + TimeText.hm(to * 1000))
+        restarts = 0
+        playArchiveAt(a, to)
+        updatePosition()
+    }
+
     // Fast forward / rewind: archive ±5 min, file ±30 s; Play/Pause for files.
     // Перемотка: архив ±5 мин, файл ±30 с; Play/Pause для файлов.
     private fun mediaKey(code: Int, first: Boolean): Boolean {
@@ -901,9 +1147,20 @@ class MainActivity : ComponentActivity(), NavHost {
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD -> 1
             KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> -1
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> 0
+            KeyEvent.KEYCODE_MEDIA_STOP -> 2
             else -> return false
         }
         if (!first || nav.playing == null) return true
+        // 1.5.0: Stop restarts the stream (the archive from the same place).
+        // 1.5.0: Stop перезапускает поток (архив — с того же места).
+        if (d == 2) {
+            val a = arch
+            AppLog.i("PLAY", "restart by the Stop key")
+            restarts = 0
+            if (a != null) playArchiveAt(a, archPos(a)) else nav.playing?.let { engine.play(it) }
+            nav.showInfo()
+            return true
+        }
         if (d == 0) {
             if (engine.isFile() && arch == null) {
                 engine.togglePause()
@@ -937,10 +1194,12 @@ class MainActivity : ComponentActivity(), NavHost {
         }
         val a = arch
         if (a != null) {
-            val pos = archPos(a)
+            val pending = pendingSeek >= 0
+            val pos = if (pending) pendingSeek else archPos(a)
             val s = a.prog.s / 1000
             val e = a.prog.e / 1000
-            ui.posText = TimeText.hm(pos * 1000) + "  (" + TimeText.clock((pos - s) * 1000) + " / " + TimeText.clock((e - s) * 1000) + ")"
+            ui.posText = (if (pending) "→ " else TimeText.hm(pos * 1000) + "  (") +
+                TimeText.clock((pos - s) * 1000) + " / " + TimeText.clock((e - s) * 1000) + if (pending) "" else ")"
             ui.posFrac = if (e > s) ((pos - s).toFloat() / (e - s)).coerceIn(0f, 1f) else 0f
         } else if (engine.isFile()) {
             val d = engine.duration()
@@ -960,7 +1219,8 @@ class MainActivity : ComponentActivity(), NavHost {
         items.add(PopItem(S.t("ok")))
         val canWatch = p.s <= now
         if (canWatch) items.add(PopItem(S.t("ctxWatch")))
-        val pop = Popup("description", p.t, head + p.d.ifEmpty { S.t("noDesc") }, items, 0, { i -> if (i == 1) programmeOk(ch, p) })
+        val known = Epg.descOf(p)
+        val pop = Popup("description", p.t, head + known.ifEmpty { S.t("noDesc") }, items, 0, { i -> if (i == 1) programmeOk(ch, p) })
         showPopup(pop)
         if (p.off < 0) return
         val t0 = System.currentTimeMillis()
@@ -976,9 +1236,34 @@ class MainActivity : ComponentActivity(), NavHost {
             val f = full
             AppLog.i("UI", "description: " + (if (f != null) "file, " + f.length + " characters" else "memory, " + p.d.length + " characters") +
                 " in " + (System.currentTimeMillis() - t0) + " ms")
-            if (f != null && f.isNotEmpty() && ui.popup === pop) {
-                pop.message = head + f
-                refresh()
+            if (f != null && f.isNotEmpty()) {
+                Epg.putDesc(p, f)
+                if (ui.popup === pop) {
+                    pop.message = head + f
+                    refresh()
+                }
+            }
+        }
+    }
+
+    private fun readDesc(p: Prog) {
+        if (Epg.hasDesc(p) || p.off < 0) return
+        val k = p.cid + "|" + p.s
+        if (!descWanted.add(k)) return
+        scope.launch {
+            var full: String? = null
+            withContext(Dispatchers.IO) {
+                try {
+                    full = Epg.fullDesc(p)
+                } catch (e: Exception) {
+                    AppLog.w("EPG", "description: " + e.javaClass.simpleName)
+                }
+            }
+            descWanted.remove(k)
+            val f = full
+            if (f != null) {
+                Epg.putDesc(p, f)
+                ui.epgTick++
             }
         }
     }
@@ -1017,7 +1302,7 @@ class MainActivity : ComponentActivity(), NavHost {
     // поэтому короткое время после открытия окно не принимает OK.
     private fun showInput(
         what: String, title: String, message: String, text: String, hint: String,
-        isLink: Boolean, onSubmit: (String) -> Unit
+        isLink: Boolean, okText: String = S.t("ok"), onSubmit: (String) -> Unit
     ) {
         input?.dismiss()
         AppLog.i("UI", "input open: $what")
@@ -1040,7 +1325,7 @@ class MainActivity : ComponentActivity(), NavHost {
             .setTitle(title)
             .setMessage(message)
             .setView(box)
-            .setPositiveButton(S.t("ok"), null)      // the click is set below / нажатие задаётся ниже
+            .setPositiveButton(okText, null)          // the click is set below / нажатие задаётся ниже
             .setNegativeButton(S.t("cancel")) { _, _ -> AppLog.i("UI", "input close: cancel") }
             .setOnCancelListener { AppLog.i("UI", "input close: back") }
             .create()
@@ -1153,6 +1438,7 @@ class MainActivity : ComponentActivity(), NavHost {
             Storage.writeCache(this@MainActivity, p.id, r.text)
             showPlaylist(p, r.playlist, startup = false)
             ui.stale = false
+            plFreshAt = System.currentTimeMillis()
         }
     }
 
@@ -1177,6 +1463,7 @@ class MainActivity : ComponentActivity(), NavHost {
             if (c != null && c.channels.isNotEmpty()) {
                 ui.busy = ""
                 ui.stale = false
+                plFreshAt = 0L
                 showPlaylist(p, c, startup)
                 // The fresh list is loaded after the video starts, or soon if nothing plays.
                 // Свежий список грузится после старта видео или скоро, если ничего не играет.
@@ -1204,6 +1491,7 @@ class MainActivity : ComponentActivity(), NavHost {
             if (r != null) {
                 Storage.writeCache(this@MainActivity, p.id, r.text)
                 ui.stale = false
+                plFreshAt = System.currentTimeMillis()
                 showPlaylist(p, r.playlist, startup)
             } else if (startup || playlist == null) {
                 // No copy and no network: the error text in the channel column, the cursor on
@@ -1235,7 +1523,6 @@ class MainActivity : ComponentActivity(), NavHost {
         searchCat = null
         if (Protection.noteGroups(Catalog.groupsOf(pl).keys)) AppLog.i("UI", "new groups checked for 18+")
         Storage.save(this)
-        purgeFavorites()
         ui.playlistName = p.name
         ui.listError = ""
         rebuildRows(reset = true)
@@ -1295,13 +1582,13 @@ class MainActivity : ComponentActivity(), NavHost {
                 return@launch
             }
             ui.stale = false
+            plFreshAt = System.currentTimeMillis()
             val old = Storage.readCache(this@MainActivity, p.id)
             Storage.writeCache(this@MainActivity, p.id, r.text)
             if (old != r.text) {
                 playlist = r.playlist
                 if (Protection.noteGroups(Catalog.groupsOf(r.playlist).keys)) Storage.save(this@MainActivity)
-                purgeFavorites()
-                // The search is made again on the new list / Поиск выполняется заново на новом списке
+                        // The search is made again on the new list / Поиск выполняется заново на новом списке
                 if (searchCat != null) searchCat = makeSearch(searchKind, searchQuery)
                 rebuildRows(reset = false)
                 AppLog.i("LOAD", "playlist: updated, " + r.playlist.channels.size + " channels")
@@ -1391,12 +1678,30 @@ class MainActivity : ComponentActivity(), NavHost {
         showPopup(Popup("search kind", S.t("svcSearch"), "", items, searchKind, { i -> if (i < 3) searchInput(i) }))
     }
 
+    // Programmes and descriptions: "Next" instead of OK, then the depth window (1.5.0).
+    // Передачи и описания: «Далее» вместо OK, затем окно глубины (1.5.0).
     private fun searchInput(kind: Int) {
         val title = S.t(when (kind) { 1 -> "findTitle"; 2 -> "findDesc"; else -> "findChan" })
         showInput(
             what = "search $kind", title = title, message = S.t("findMaskHint"),
-            text = if (kind == searchKind) searchQuery else "", hint = "", isLink = false
-        ) { raw -> runSearch(kind, raw.trim()) }
+            text = if (kind == searchKind) searchQuery else "", hint = "", isLink = false,
+            okText = if (kind == 0) S.t("ok") else S.t("findNext")
+        ) { raw ->
+            val q = raw.trim()
+            if (kind == 0) runSearch(q) else findDepth(kind, q)
+        }
+    }
+
+    // "1 day / 3 days / Maximum"; the cursor is on "1 day", so a second OK searches at once.
+    // «1 день / 3 дня / Максимум»; курсор на «1 день» — второй OK сразу ищет.
+    private fun findDepth(kind: Int, q: String) {
+        if (TextUtil.findRegex(q) == null) return
+        val msg = (if (kind == 2) S.t("findScanWarn") + "\n\n" else "") + S.t("findDepthMsg")
+        val days = listOf(1, 3, 0)
+        val items = listOf(PopItem(S.t("depth1")), PopItem(S.t("depth3")), PopItem(S.t("depthMax")), PopItem(S.t("cancel")))
+        showPopup(Popup("search depth", S.t(if (kind == 2) "findDesc" else "findTitle") + ": " + q, msg, items, 0, { i ->
+            if (i < 3) runFind(kind, q, days[i])
+        }))
     }
 
     // Masks * and ?, transliteration; hidden, locked and 18+ groups are not searched.
@@ -1407,56 +1712,152 @@ class MainActivity : ComponentActivity(), NavHost {
         return pl.channels.filter { Protection.general(it.group) && rx.containsMatchIn(it.name) }
     }
 
-    // Programmes by title (kind 1) or by the first 200 characters of the description (kind 2):
-    // up to 300 nearest to now; past ones by time, then on air, then future ones by time.
-    // Передачи по названию (вид 1) или по первым 200 символам описания (вид 2): до 300 ближайших
-    // к «сейчас»; прошедшие по времени, затем идущие, затем будущие по времени.
-    private fun makeSearch(kind: Int, q: String): Category? {
-        if (kind == 0) {
-            val found = findChannels(q)
-            return if (found.isEmpty()) null else Category(Catalog.SEARCH, S.t("searchPrefix") + " " + q, found)
-        }
-        val pl = playlist ?: return null
-        val rx = TextUtil.findRegex(q) ?: return null
+    // How far back each channel is searched: 1 day; 3 days or the archive depth only for channels
+    // with an archive (days: 1, 3, or 0 = maximum).
+    // Насколько назад ищется каждый канал: сутки; 3 дня или глубина архива — только у каналов
+    // с архивом (days: 1, 3 или 0 = максимум).
+    private fun searchFrom(days: Int): Map<String, Pair<Channel, Long>> {
+        val pl = playlist ?: return emptyMap()
         val now = System.currentTimeMillis()
-        val all = ArrayList<Pair<Channel, Prog>>()
+        val out = HashMap<String, Pair<Channel, Long>>()
         for (ch in pl.channels) {
             if (!Protection.general(ch.group)) continue
-            for (p in Epg.list(ch)) {
-                if (rx.containsMatchIn(if (kind == 1) p.t else p.d)) all.add(ch to p)
-            }
+            val key = EpgText.key(ch)
+            if (out.containsKey(key)) continue
+            val dep = archInfo(ch)?.d ?: 0
+            val d = when (days) { 1 -> 1; 3 -> minOf(3, dep); else -> dep }
+            out[key] = ch to now - maxOf(1, minOf(d, 14)) * Epg.DAY
         }
+        return out
+    }
+
+    // Up to 300 nearest to now; past ones by time, then on air, then future ones by time.
+    // До 300 ближайших к «сейчас»; прошедшие по времени, затем идущие, затем будущие по времени.
+    private fun resultCategory(kind: Int, q: String, all: List<Pair<Channel, Prog>>, total: Int): Category? {
         if (all.isEmpty()) return null
-        val near = all.sortedBy { Math.abs(it.second.s - now) }.take(300)
+        val now = System.currentTimeMillis()
+        val near = if (all.size > 300) all.sortedBy { Math.abs(it.second.s - now) }.take(300) else all
         val ordered = near.filter { it.second.e <= now }.sortedBy { it.second.s } +
             near.filter { it.second.s <= now && now < it.second.e } +
             near.filter { it.second.s > now }.sortedBy { it.second.s }
         val prefix = S.t(if (kind == 1) "findTitlePrefix" else "findDescPrefix")
         return Category(
             Catalog.SEARCH, prefix + " " + q, ordered.map { it.first }, progs = ordered.map { it.second },
-            countText = if (all.size > near.size) S.t("findFirst").replace("{n}", near.size.toString()) else null
+            countText = if (total > near.size) S.t("findFirst").replace("{n}", near.size.toString()) else null
         )
     }
 
-    // The results become the category "Search: ..." with the cursor on its first row.
+    // Programme titles from memory / Названия передач из памяти
+    private fun findTitles(q: String, days: Int): Category? {
+        val rx = TextUtil.findRegex(q) ?: return null
+        val now = System.currentTimeMillis()
+        val all = ArrayList<Pair<Channel, Prog>>()
+        for ((key, v) in searchFrom(days)) {
+            val list = Epg.byKey[key] ?: continue
+            for (p in list) if (p.e > v.second && p.s < now + Epg.DAY && rx.containsMatchIn(p.t)) all.add(v.first to p)
+        }
+        return resultCategory(1, q, all, all.size)
+    }
+
+    private fun makeSearch(kind: Int, q: String): Category? {
+        if (kind == 0) {
+            val found = findChannels(q)
+            return if (found.isEmpty()) null else Category(Catalog.SEARCH, S.t("searchPrefix") + " " + q, found)
+        }
+        // After an update of the playlist the programme results are made again from memory.
+        // После обновления плейлиста результаты передач строятся заново из памяти.
+        return findTitles(q, searchDays)
+    }
+
+    // Channels: the results become the category "Search: ..." with the cursor on its first row.
     // Nothing found = a window, the previous results stay.
-    // Результаты становятся категорией «Поиск: ...» с курсором на первой строке.
+    // Каналы: результаты становятся категорией «Поиск: ...» с курсором на первой строке.
     // Ничего не найдено = окно, прежние результаты остаются.
-    private fun runSearch(kind: Int, q: String) {
+    private fun runSearch(q: String) {
         if (TextUtil.findRegex(q) == null) return
-        val t0 = System.currentTimeMillis()
-        val cat = makeSearch(kind, q)
-        AppLog.i("UI", "search $kind: " + q.length + " characters -> " + (cat?.channels?.size ?: 0) +
-            " in " + (System.currentTimeMillis() - t0) + " ms")
+        val cat = makeSearch(0, q)
+        AppLog.i("UI", "search channels: " + q.length + " characters -> " + (cat?.channels?.size ?: 0))
+        showResults(0, q, 0, cat)
+    }
+
+    private fun showResults(kind: Int, q: String, days: Int, cat: Category?) {
         if (cat == null) {
-            showMessage("nothing found", S.t("searchTitle"), S.t("noResults").replace("{q}", q))
+            val more = if (kind != 0 && ui.epgState == "loading") " " + S.t("epgLoading") else ""
+            showMessage("nothing found", S.t(if (kind == 0) "searchTitle" else "findTitle"), S.t("noResults").replace("{q}", q) + more)
             return
         }
         searchKind = kind
         searchQuery = q
+        searchDays = days
         searchCat = cat
         rebuildRows(reset = false)
         nav.openCategory(Catalog.SEARCH, null)
+    }
+
+    // Programmes (from memory) or descriptions (the whole file again over the network, 1.5.0).
+    // Передачи (из памяти) или описания (весь файл заново через сеть, 1.5.0).
+    private fun runFind(kind: Int, q: String, days: Int) {
+        if (ui.epgState != "ready" && ui.epgState != "loading") {
+            showMessage("search", S.t("findTitle"), S.t(when (ui.epgState) { "nolink" -> "epgNoSource"; "error" -> "epgError"; else -> "epgLoading" }))
+            return
+        }
+        val t0 = System.currentTimeMillis()
+        if (kind == 1) {
+            val cat = findTitles(q, days)
+            AppLog.i("UI", "search programmes, days $days: " + q.length + " characters -> " + (cat?.channels?.size ?: 0) +
+                " in " + (System.currentTimeMillis() - t0) + " ms")
+            showResults(1, q, days, cat)
+            return
+        }
+        if (ui.epgState != "ready" || Epg.url.isEmpty()) {
+            showMessage("search", S.t("findDesc"), S.t("findErrBusy"))
+            return
+        }
+        val rx = TextUtil.findRegex(q) ?: return
+        val from = searchFrom(days)
+        val lo = from.mapValues { it.value.second }
+        var stopped = false
+        val title = S.t("findDesc") + ": " + q
+        val pop = Popup("description search", title, S.t("findScanMsg").replace("{a}", "0").replace("{b}", "…"),
+            listOf(PopItem(S.t("stopWord"))), 0, { stopped = true }, { stopped = true })
+        showPopup(pop)
+        AppLog.i("UI", "search descriptions, days $days: reading the guide file")
+        scope.launch {
+            var r: Epg.ScanResult? = null
+            withContext(Dispatchers.IO) {
+                r = Epg.scanDesc(rx, lo, { a, b ->
+                    handler.post {
+                        if (ui.popup === pop) {
+                            pop.message = S.t("findScanMsg").replace("{a}", a.toString()).replace("{b}", if (b > 0) b.toString() else "…")
+                            refresh()
+                        }
+                    }
+                }, { stopped || isFinishing })
+            }
+            if (isFinishing) return@launch
+            if (ui.popup === pop) closePopup(false)
+            val res = r ?: return@launch
+            AppLog.i("UI", "search descriptions: found " + res.total + " in " + (System.currentTimeMillis() - t0) + " ms" +
+                (if (res.error.isNotEmpty()) ", error " + res.error else "") + if (res.stopped) ", stopped" else "")
+            if (res.error.isNotEmpty()) {
+                showMessage("search", S.t("findDesc"), S.t("findErrNet"))
+                return@launch
+            }
+            // The programme from memory (with its place in the file), if it is there.
+            // Передача из памяти (с местом в файле), если она там есть.
+            val all = ArrayList<Pair<Channel, Prog>>()
+            for ((key, p) in res.found) {
+                val ch = from[key]?.first ?: continue
+                val mem = Epg.byKey[key]?.firstOrNull { it.s == p.s }
+                if (mem != null && !Epg.hasDesc(mem)) Epg.putDesc(mem, p.d)
+                all.add(ch to (mem ?: p))
+            }
+            if (res.stopped && all.isEmpty()) {
+                showMessage("search", S.t("findDesc"), S.t("findStopped"))
+                return@launch
+            }
+            showResults(2, q, days, resultCategory(2, q, all, res.total))
+        }
     }
 
     // ---------- language / язык ----------
@@ -1529,8 +1930,7 @@ class MainActivity : ComponentActivity(), NavHost {
         val p = Storage.byId(currentId)
         var plValue = p?.name ?: ""
         val pl = playlist
-        if (pl != null) plValue += " · " + S.t("channels").replace("{n}", pl.channels.size.toString())
-        if (ui.stale) plValue += " " + S.t("staleShort")
+        if (pl != null) plValue += " · " + playlistStatus()
         val groups = if (pl == null) 0 else Catalog.groupsOf(pl).size
         return listOf(
             SetRow("playlist", S.t("playlistRow") + " >", plValue),
@@ -1544,13 +1944,34 @@ class MainActivity : ComponentActivity(), NavHost {
         )
     }
 
-    private fun epgStatus(): String = when (ui.epgState) {
-        "loading" -> S.t("epgLoadingShort") + if (ui.epgMb > 0) " " + ui.epgMb + " MB" else ""
-        "nolink" -> S.t("epgNoSourceShort")
-        "error" -> S.t("epgErrorShort")
-        "ready" -> S.t("epgStatus").replace("{n}", S.t("channels").replace("{n}", Epg.channelsWith.toString()))
-            .replace("{time}", TimeText.hm(Epg.loadedAt))
-        else -> ""
+    // 1.5.0: is the guide up to date (fresh, updating, out of date) / актуальна ли программа
+    private fun epgStatus(): String {
+        val progress = if (ui.epgMb > 0) ui.epgMb.toString() + (if (epgTotalMb > 0) "/$epgTotalMb" else "") else ""
+        if (ui.epgState == "loading") {
+            return if (progress.isNotEmpty()) S.t("epgLoadingP").replace("{p}", progress) else S.t("epgLoadingShort")
+        }
+        if (ui.epgState == "ready") {
+            val a = System.currentTimeMillis() - Epg.loadedAt
+            val ago = if (a < 3600_000L) S.t("agoMin").replace("{n}", (a / 60_000L).toString())
+            else S.t("agoHour").replace("{n}", (a / 3600_000L).toString())
+            if (epgLoading && progress.isNotEmpty()) return S.t("epgRefreshing").replace("{p}", progress).replace("{ago}", ago)
+            // A fresh copy is due after 12 h; 13 h and older — the update failed.
+            // Свежая копия положена через 12 ч; 13 ч и старше — обновить не удалось.
+            if (a > 13 * 3600_000L) return S.t("epgOld").replace("{ago}", ago)
+            return S.t("epgFresh").replace("{ago}", ago).replace("{n}", S.count(Epg.channelsWith))
+        }
+        return when (ui.epgState) {
+            "nolink" -> S.t("epgNoSourceShort")
+            "error" -> S.t("epgErrorShort")
+            else -> ""
+        }
+    }
+
+    // 1.5.0: "updated at 15:16" / "saved copy, updating…" / "saved copy, could not update"
+    private fun playlistStatus(): String = when {
+        ui.stale -> S.t("staleNote")
+        plFreshAt > 0 -> S.t("plUpdated").replace("{t}", TimeText.hm(plFreshAt))
+        else -> S.t("plUpdating")
     }
 
     private fun archName(t: String): String = when (t) {
@@ -1566,7 +1987,7 @@ class MainActivity : ComponentActivity(), NavHost {
         val rows = ArrayList<SetRow>()
         rows.add(SetRow("pls", S.t("playlistsRow") + " >", p?.name ?: ""))
         if (p != null) {
-            rows.add(SetRow("refresh", S.t("sRefresh")))
+            rows.add(SetRow("refresh", S.t("sRefresh"), playlistStatus()))
             rows.add(SetRow("arch", S.t("archRow"), archName(p.archT)))
             rows.add(SetRow("archd", S.t("archDaysRow"), S.t("archDaysValue").replace("{n}", p.archD.toString())))
         }
@@ -1602,8 +2023,7 @@ class MainActivity : ComponentActivity(), NavHost {
             NavKey.PAGE_UP, NavKey.CH_UP -> page.page(-1)
             NavKey.PAGE_DOWN, NavKey.CH_DOWN -> page.page(1)
             NavKey.LEFT -> if (first) { settingsBack(); return }
-            NavKey.OK -> if (first) { settingsOk(page); return }
-            NavKey.RIGHT -> {}
+            NavKey.OK, NavKey.RIGHT -> {}
         }
         refresh()
     }
@@ -1632,7 +2052,9 @@ class MainActivity : ComponentActivity(), NavHost {
                     ui.settings = SettingsPage(SetPage.PLAYLIST, S.t("playlistRow"), "", playlistRows(), 0)
                     refresh()
                 }
-                "epg" -> if (epgLink.isNotEmpty()) {
+                "epg" -> if (epgLoading) {
+                    toast(S.t("epgAlready"))
+                } else if (epgLink.isNotEmpty()) {
                     AppLog.i("EPG", "manual update")
                     loadEpg()
                     updateSettingsPage()
@@ -1747,7 +2169,7 @@ class MainActivity : ComponentActivity(), NavHost {
     override fun openExitDialog() {
         ask("exit", S.t("exitTitle"), "", S.t("exit")) {
             AppLog.i("APP", "exit")
-            finish()
+            finishAndRemoveTask()
         }
     }
 

@@ -15,7 +15,20 @@ object TextUtil {
         if (!low.contains("://")) s = "https://$s"
         else if (low.startsWith("http://")) s = "http://" + s.substring(7)
         else if (low.startsWith("https://")) s = "https://" + s.substring(8)
-        return s
+        return dropboxDirect(s)
+    }
+
+    private val DROPBOX = Regex("^(https?://)(?:www\\.)?dropbox\\.com(/.*)$", RegexOption.IGNORE_CASE)
+    private val DL = Regex("([?&])dl=[01](&|$)")
+
+    // 1.5.0: a Dropbox share link gives a web page, not the file: www.dropbox.com ->
+    // dl.dropboxusercontent.com, without "dl=0" / "dl=1". Other links stay as they are.
+    // 1.5.0: ссылка общего доступа Dropbox отдаёт веб-страницу, а не файл: www.dropbox.com ->
+    // dl.dropboxusercontent.com, без «dl=0» / «dl=1». Остальные ссылки не меняются.
+    fun dropboxDirect(s: String): String {
+        val m = DROPBOX.find(s) ?: return s
+        val out = m.groupValues[1] + "dl.dropboxusercontent.com" + m.groupValues[2]
+        return out.replace(DL) { x -> if (x.groupValues[2].isNotEmpty()) x.groupValues[1] else "" }
     }
 
     // http(s) and a dot or a colon in the server name / http(s) и точка или двоеточие в имени сервера
