@@ -141,6 +141,8 @@ sub onDialogButton()
         onGroupModeButton(b, ctx)
     else if kind = "context" then
         onContextButton(b, ctx)
+    else if kind = "shift" then
+        onShiftButton(b, ctx)
     else if kind = "findDepth" then
         onFindDepthButton(b, ctx)
     else if kind = "findScan" then
