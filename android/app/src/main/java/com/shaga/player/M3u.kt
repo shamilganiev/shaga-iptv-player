@@ -22,7 +22,9 @@ class Channel(
     // Атрибуты архива канала (или заголовка #EXTM3U): тип, дни, шаблон ссылки.
     val catchup: String = "",
     val catchupDays: Int = 0,
-    val catchupSource: String = ""
+    val catchupSource: String = "",
+    // 1.6.0: tvg-shift of the channel (or of the #EXTM3U header), ms / сдвиг программы, мс
+    val tvgShift: Long = 0L
 )
 
 // catchup / catchup-type, catchup-source / catchup-template, catchup-days / tvg-rec / timeshift;
@@ -75,12 +77,21 @@ object M3u {
         return CatchupAttr(t, if (d > 0) d else 3, src)
     }
 
+    // 1.6.0: tvg-shift "+3", "-2.5" hours -> ms (from -12 to +12 h); anything else -> 0
+    // 1.6.0: tvg-shift «+3», «-2.5» часа -> мс (от −12 до +12 ч); прочее -> 0
+    fun shiftOf(v: String?): Long {
+        val h = v?.trim()?.replace(',', '.')?.removePrefix("+")?.toDoubleOrNull() ?: return 0L
+        return if (h in -12.0..12.0) Math.round(h * 3600_000.0) else 0L
+    }
+
     fun parse(text: String): Playlist {
         val channels = ArrayList<Channel>()
         val groups = HashSet<String>()
         var epg = ""
         var hdrCatch: CatchupAttr? = null
         var cu: CatchupAttr? = null
+        var hdrShift = 0L
+        var sh = 0L
 
         // Data of the channel being read / Данные канала, который сейчас читается
         var has = false
@@ -95,6 +106,7 @@ object M3u {
                 val h = parseAttrs(line)
                 epg = h["url-tvg"] ?: h["x-tvg-url"] ?: ""
                 hdrCatch = catchupOf(h)
+                hdrShift = shiftOf(h["tvg-shift"])
                 continue
             }
             if (line.startsWith("#EXTINF:", ignoreCase = true)) {
@@ -107,6 +119,7 @@ object M3u {
                 tvgId = a["tvg-id"] ?: ""
                 tvgName = a["tvg-name"] ?: ""
                 cu = catchupOf(a) ?: hdrCatch
+                sh = if (a.containsKey("tvg-shift")) shiftOf(a["tvg-shift"]) else hdrShift
                 extGrp = ""; ua = ""; ref = ""
                 continue
             }
@@ -143,7 +156,8 @@ object M3u {
                         url = line, userAgent = ua, referrer = ref,
                         catchup = if (has) cu?.t ?: "" else "",
                         catchupDays = if (has) cu?.d ?: 0 else 0,
-                        catchupSource = if (has) cu?.src ?: "" else ""
+                        catchupSource = if (has) cu?.src ?: "" else "",
+                        tvgShift = if (has) sh else hdrShift
                     )
                 )
                 groups.add(g)

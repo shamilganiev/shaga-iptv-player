@@ -12,14 +12,15 @@
 '   playlists[].arch: { t: "auto"|"off"|"shift"|"flussonic"|"xc", d: days } (archive / архив),
 '   groupModes: { "g:<group name>": "s" | "p" | "h" } (shown / PIN / hidden),
 '   favorites: [channel names / названия каналов], lastChannel: { n: name, g: group },
-'   zapMode: "list" (Up = smaller number / вверх = меньший номер) | "classic" }
+'   zapMode: "list" (Up = smaller number / вверх = меньший номер) | "classic",
+'   shifts: { channel name: hours } (1.6.0), findHist: { chan|title|desc: [ { q, d } ] } (1.6.0) }
 
 function storageSection() as object
     return CreateObject("roRegistrySection", "ShaGaIPTV")
 end function
 
 function storageDefault() as object
-    return { v: 1, lang: "auto", lastOkId: "", nextId: 1, playlists: [], pin: "", groupModes: {}, favorites: [], lastChannel: invalid, zapMode: "list" }
+    return { v: 1, lang: "auto", lastOkId: "", nextId: 1, playlists: [], pin: "", groupModes: {}, favorites: [], lastChannel: invalid, zapMode: "list", shifts: {}, findHist: { chan: [], title: [], desc: [] } }
 end function
 
 function storageLoad() as object
@@ -50,6 +51,14 @@ function storageMigrate(d as object) as object
     if d.favorites <> invalid and type(d.favorites) = "roArray" then out.favorites = d.favorites
     if d.lastChannel <> invalid and type(d.lastChannel) = "roAssociativeArray" then out.lastChannel = d.lastChannel
     if d.zapMode = "classic" then out.zapMode = "classic"
+    ' 1.6.0: own guide shift per channel name (hours) and search history (up to 10 per kind)
+    ' 1.6.0: свой сдвиг программы по названию канала (часы) и история поиска (до 10 на вид)
+    if d.shifts <> invalid and type(d.shifts) = "roAssociativeArray" then out.shifts = d.shifts
+    if d.findHist <> invalid and type(d.findHist) = "roAssociativeArray" then
+        for each k in ["chan", "title", "desc"]
+            if d.findHist[k] <> invalid and type(d.findHist[k]) = "roArray" then out.findHist[k] = d.findHist[k]
+        end for
+    end if
     if d.playlists <> invalid and type(d.playlists) = "roArray" then
         for each p in d.playlists
             if p <> invalid and p.url <> invalid and p.id <> invalid then
