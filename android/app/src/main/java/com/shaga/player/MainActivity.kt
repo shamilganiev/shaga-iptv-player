@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity(), NavHost {
     private var searchQuery = ""
     private var searchCat: Category? = null
     private var searchDays = 1
+    private var findSrc: Map<String, List<Prog>>? = null   // 1.6.0: the guide the results come from / программа результатов
 
     // The archive being played: channel, programme, link rules, own clock (SPEC: the position of
     // shift streams goes by the clock, so it is counted here).
@@ -69,8 +70,8 @@ class MainActivity : ComponentActivity(), NavHost {
         var played = false              // the picture has appeared at least once / картинка появлялась
     }
     private var arch: ArchSession? = null
-    private var pendingSeek = -1L        // 1.5.1: the archive place the presses add up to, s / куда копятся нажатия
-    private val seekNow = Runnable { applySeek() }
+    private var seekBack = -1L           // 1.6.0: seek target, s back from now (0 = live); -1 = none / цель перемотки
+    private val seekIdle = Runnable { seekCancel("15 s without presses") }
 
     // 1.5.0 / 1.5.1: looking after the stream: restart on an error, on the end of a live stream or
     // after 25 s of buffering, up to 3 times in a row; the count is reset after 2 minutes of
@@ -134,6 +135,9 @@ class MainActivity : ComponentActivity(), NavHost {
 
         ui.isTv = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         Storage.load(this)
+        // 1.6.0: the guide shift of a channel: own (hours, by name) or tvg-shift of the playlist
+        // 1.6.0: сдвиг программы канала: свой (часы, по названию) или tvg-shift плейлиста
+        Epg.shiftOf = { ch -> Storage.shifts[ch.name]?.let { Math.round(it * 3600_000.0) } ?: ch.tvgShift }
         S.init(Storage.lang, Locale.getDefault().language)
         ui.lang = S.lang
 
@@ -875,6 +879,7 @@ class MainActivity : ComponentActivity(), NavHost {
     }
 
     private fun epgChanged() {
+        refreshFind(false)       // 1.6.0: a new guide — recount the programme results / пересчёт результатов
         ui.epgTick++
         nav.refreshGuide()
         updateSettingsPage()
@@ -902,7 +907,7 @@ class MainActivity : ComponentActivity(), NavHost {
             restarts = 0
         }
         val a = arch
-        if (a != null && a.played && pendingSeek < 0 && archPos(a) * 1000 >= a.prog.e + 15_000L) {
+        if (a != null && a.played && archPos(a) * 1000 >= a.prog.e + 15_000L) {
             // The stream goes on by itself (shift): only the labels change.
             // Поток идёт сам (shift): меняются только подписи.
             val next = nextProg(a)
@@ -1033,6 +1038,10 @@ class MainActivity : ComponentActivity(), NavHost {
         val depthFrom = System.currentTimeMillis() - minOf(info.d, 14) * Epg.DAY
         return if (r.more && from > depthFrom + 60_000L) {
             listOf(Prog(Nav.MORE, Nav.MORE, S.t("loadMore"), "", -1L, "")) + r.list
+        } else if (r.list[0].s > depthFrom + 12 * 3600_000L) {
+            // 1.5.2: the provider sent no earlier days (more than 12 h short of the archive depth)
+            // 1.5.2: провайдер не прислал более ранних дней (не хватает больше 12 ч до глубины архива)
+            listOf(Prog(Nav.GAP, Nav.GAP, S.t("archGap").replace("{n}", info.d.toString()), "", -1L, "")) + r.list
         } else {
             listOf(Prog(Nav.HEAD, Nav.HEAD, S.t("archStart").replace("{n}", info.d.toString()), "", -1L, "")) + r.list
         }
@@ -1081,8 +1090,8 @@ class MainActivity : ComponentActivity(), NavHost {
     }
 
     private fun playArchiveAt(s: ArchSession, startSec: Long) {
-        handler.removeCallbacks(seekNow)
-        pendingSeek = -1L
+        handler.removeCallbacks(seekIdle)
+        seekBack = -1L
         s.startSec = startSec
         s.since = 0L
         val url = Catchup.url(s.ch.url, s.info, startSec, s.prog.e / 1000, System.currentTimeMillis() / 1000)
@@ -1090,8 +1099,8 @@ class MainActivity : ComponentActivity(), NavHost {
     }
 
     private fun endArchive() {
-        handler.removeCallbacks(seekNow)
-        pendingSeek = -1L
+        handler.removeCallbacks(seekIdle)
+        seekBack = -1L
         if (arch != null) {
             arch = null
             ui.archive = null
@@ -1101,47 +1110,104 @@ class MainActivity : ComponentActivity(), NavHost {
     private fun archPos(s: ArchSession): Long =
         s.startSec + if (s.since > 0) (System.currentTimeMillis() - s.since) / 1000 else 0L
 
-    // Left/Right in full screen: the archive ±60 s (a restart of the stream from the new place),
-    // a file ±10 s; the live stream — nothing.
-    // Влево/вправо на полном экране: архив ±60 с (перезапуск потока с нового места), файл ±10 с;
-    // эфир — ничего.
+    // ---------- 1.6.0: seek in full screen / перемотка на полном экране ----------
+    // Presses only move the target (Left/Right ±1 min, rewind/fast forward ±10 min) and show it:
+    // "Live" or "Archive: -0:45:34" (over a day: "-1 day 0:45:34"). Only OK starts the stream from
+    // there: target "now" — live, else the archive from that time. Back or 15 s without presses
+    // cancel the target. Live channels with an archive and the archive; files seek at once.
+    // Нажатия только двигают цель (влево/вправо ±1 мин, перемотка ±10 мин) и показывают её:
+    // «Эфир» или «Архив: -0:45:34» (больше суток — «-1 день и 0:45:34»). Поток с выбранного места
+    // запускает только OK: цель «сейчас» — эфир, иначе — архив с этого времени. Назад или 15 с без
+    // нажатий — цель отменяется. Эфир канала с архивом и архив; файлы перематываются сразу.
     override fun seek(d: Int) {
         seekBy(d, archStep = 60L, fileStep = 10_000L)
     }
 
+    private fun playingInfo(): ArchInfo? = nav.playing?.let { archInfo(it) }
+
+    // Where the show is: seconds back from now (live = 0) / Где показ: секунд назад от «сейчас»
+    private fun curBack(): Long {
+        val a = arch ?: return 0L
+        return maxOf(0L, System.currentTimeMillis() / 1000 - archPos(a))
+    }
+
     private fun seekBy(d: Int, archStep: Long, fileStep: Long) {
-        val a = arch
-        if (a != null) {
-            // 1.5.1: the presses add up; the stream is restarted once, 0.9 s after the last one.
-            // 1.5.1: нажатия копятся; поток перезапускается один раз через 0,9 с после последнего.
-            val nowSec = System.currentTimeMillis() / 1000
-            val base = if (pendingSeek >= 0) pendingSeek else archPos(a)
-            pendingSeek = (base + d * archStep).coerceIn(a.prog.s / 1000, maxOf(a.prog.s / 1000, minOf(a.prog.e / 1000, nowSec - 30)))
-            handler.removeCallbacks(seekNow)
-            handler.postDelayed(seekNow, 900L)
+        if (arch == null && engine.isFile()) {
+            engine.seekBy(d * fileStep)
             nav.showInfo()
             updatePosition()
             return
         }
-        if (engine.isFile()) {
-            engine.seekBy(d * fileStep)
+        val info = playingInfo()
+        if (info == null) {
             nav.showInfo()
-            updatePosition()
+            return
         }
-    }
-
-    private fun applySeek() {
-        val a = arch ?: return
-        val to = pendingSeek
-        if (to < 0) return
-        AppLog.i("PLAY", "archive: seek to " + TimeText.hm(to * 1000))
-        restarts = 0
-        playArchiveAt(a, to)
+        val base = if (seekBack >= 0) seekBack else curBack()
+        seekBack = (base - d * archStep).coerceIn(0L, info.d * 86400L)
+        handler.removeCallbacks(seekIdle)
+        handler.postDelayed(seekIdle, 15_000L)
+        nav.showInfo()
         updatePosition()
     }
 
-    // Fast forward / rewind: archive ±5 min, file ±30 s; Play/Pause for files.
-    // Перемотка: архив ±5 мин, файл ±30 с; Play/Pause для файлов.
+    override fun seekPending(): Boolean = seekBack >= 0
+
+    override fun seekCancel(why: String): Boolean {
+        if (seekBack < 0) return false
+        seekBack = -1L
+        handler.removeCallbacks(seekIdle)
+        AppLog.i("PLAY", "seek cancelled: $why")
+        nav.showInfo()
+        updatePosition()
+        return true
+    }
+
+    override fun seekApply() {
+        val b = seekBack
+        seekBack = -1L
+        handler.removeCallbacks(seekIdle)
+        val ch = nav.playing ?: return
+        if (b < 0) return
+        AppLog.i("PLAY", "seek: OK at $b s back")
+        if (b < 30) {
+            startChannel(ch)                 // "now" — live / «сейчас» — эфир
+        } else {
+            val info = archInfo(ch) ?: return
+            val at = System.currentTimeMillis() / 1000 - b
+            // No guide: a one-hour slot from the chosen place / Программы нет — свой час от выбранного места
+            val p = progAt(ch, at) ?: Prog(at * 1000, (at + 3600) * 1000, ch.name, "", -1L, "")
+            resetWatch()
+            val s = ArchSession(ch, p, info)
+            arch = s
+            ui.archive = p
+            playArchiveAt(s, at)
+        }
+        nav.showInfo()
+        updatePosition()
+    }
+
+    // The programme of a channel at the moment "at" (s), with the guide shift / Передача в момент at
+    private fun progAt(ch: Channel, at: Long): Prog? =
+        Epg.list(ch).firstOrNull { it.s / 1000 <= at && at < it.e / 1000 }
+
+    // "Live" / "Archive: -0:45:34" / "Archive: -1 day 0:45:34"
+    private fun seekLabel(back: Long): String {
+        if (back <= 0) return S.t("seekLive")
+        val d = back / 86400
+        val r = back % 86400
+        val hms = (r / 3600).toString() + ":" + "%02d".format(r / 60 % 60) + ":" + "%02d".format(r % 60)
+        if (d == 0L) return S.t("seekArch").replace("{t}", hms)
+        val n = d.toInt()
+        val m10 = n % 10
+        val m100 = n % 100
+        val w = S.t(if (m10 == 1 && m100 != 11) "dayOne" else if (m10 in 2..4 && (m100 < 12 || m100 > 14)) "dayFew" else "dayMany")
+        return S.t("seekArchDays").replace("{d}", n.toString()).replace("{w}", w).replace("{t}", hms)
+    }
+
+    // Fast forward / rewind: live with an archive and the archive ±10 min (1.6.0), file ±30 s;
+    // Play/Pause for files.
+    // Перемотка: эфир с архивом и архив ±10 мин (1.6.0), файл ±30 с; Play/Pause для файлов.
     private fun mediaKey(code: Int, first: Boolean): Boolean {
         val d = when (code) {
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD -> 1
@@ -1154,6 +1220,7 @@ class MainActivity : ComponentActivity(), NavHost {
         // 1.5.0: Stop restarts the stream (the archive from the same place).
         // 1.5.0: Stop перезапускает поток (архив — с того же места).
         if (d == 2) {
+            seekCancel("Stop")
             val a = arch
             AppLog.i("PLAY", "restart by the Stop key")
             restarts = 0
@@ -1167,7 +1234,7 @@ class MainActivity : ComponentActivity(), NavHost {
                 nav.showInfo()
             }
         } else {
-            seekBy(d, archStep = 300L, fileStep = 30_000L)
+            seekBy(d, archStep = 600L, fileStep = 30_000L)
         }
         return true
     }
@@ -1190,16 +1257,26 @@ class MainActivity : ComponentActivity(), NavHost {
     private fun updatePosition() {
         if (!nav.fullscreen) {
             if (ui.posFrac >= 0f) ui.posFrac = -1f
+            if (ui.seekText.isNotEmpty()) ui.seekText = ""
             return
         }
+        // 1.6.0: the seek target until OK, and where the show is ("Live" / "Archive: -0:45:34")
+        // 1.6.0: цель перемотки до OK и где показ («Эфир» / «Архив: -0:45:34»)
+        val pc = nav.playing
+        if (seekBack >= 0 && pc != null) {
+            val tp = if (seekBack >= 30) progAt(pc, System.currentTimeMillis() / 1000 - seekBack) else null
+            ui.seekText = "→ " + seekLabel(seekBack) + (if (tp != null) "   ·   " + TimeText.hm(tp.s) + " " + tp.t else "") +
+                "\n" + S.t("seekOk")
+        } else if (ui.seekText.isNotEmpty()) {
+            ui.seekText = ""
+        }
+        ui.whereText = if (pc != null && ui.playState == PlayState.PLAYING && playingInfo() != null) seekLabel(curBack()) else ""
         val a = arch
         if (a != null) {
-            val pending = pendingSeek >= 0
-            val pos = if (pending) pendingSeek else archPos(a)
+            val pos = archPos(a)
             val s = a.prog.s / 1000
             val e = a.prog.e / 1000
-            ui.posText = (if (pending) "→ " else TimeText.hm(pos * 1000) + "  (") +
-                TimeText.clock((pos - s) * 1000) + " / " + TimeText.clock((e - s) * 1000) + if (pending) "" else ")"
+            ui.posText = TimeText.hm(pos * 1000) + "  (" + TimeText.clock((pos - s) * 1000) + " / " + TimeText.clock((e - s) * 1000) + ")"
             ui.posFrac = if (e > s) ((pos - s).toFloat() / (e - s)).coerceIn(0f, 1f) else 0f
         } else if (engine.isFile()) {
             val d = engine.duration()
@@ -1668,14 +1745,96 @@ class MainActivity : ComponentActivity(), NavHost {
 
     // "> Search": channels, programmes, descriptions (the last two when there is a TV guide).
     // «> Поиск»: каналы, передачи, описания (последние два — когда есть программа передач).
+    // 1.6.0: under the kinds — the history (up to 10 queries of each kind): OK repeats the search
+    // of the same kind and depth; the last item clears the history.
+    // 1.6.0: под видами поиска — история (до 10 запросов каждого вида): OK повторяет поиск того же
+    // вида и глубины; последний пункт очищает историю.
     override fun openSearch() {
         if (playlist == null) return
-        if (Epg.byKey.isEmpty()) {
+        val epg = Epg.byKey.isNotEmpty()
+        val acts = ArrayList<Pair<String, () -> Unit>>()
+        acts.add(S.t("findChan") to { searchInput(0) })
+        if (epg) {
+            acts.add(S.t("findTitle") to { searchInput(1) })
+            acts.add(S.t("findDesc") to { searchInput(2) })
+        }
+        val depth = mapOf(1 to S.t("depth1"), 3 to S.t("depth3"), 0 to S.t("depthMax"))
+        var any = false
+        for ((kind, list) in Storage.findHist) {
+            if (kind != "chan" && !epg) continue
+            for (h in list) {
+                any = true
+                val k = when (kind) { "title" -> 1; "desc" -> 2; else -> 0 }
+                val label = S.t(when (k) { 1 -> "histTitle"; 2 -> "histDesc"; else -> "histChan" }) + ": " + h.q +
+                    if (k == 0) "" else " · " + (depth[h.d] ?: "")
+                acts.add(label to {
+                    AppLog.i("UI", "search history: $kind")
+                    if (k == 0) runSearch(h.q) else runFind(k, h.q, h.d)
+                })
+            }
+        }
+        if (!any && !epg) {
             searchInput(0)
             return
         }
-        val items = listOf(PopItem(S.t("findChan")), PopItem(S.t("findTitle")), PopItem(S.t("findDesc")), PopItem(S.t("cancel")))
-        showPopup(Popup("search kind", S.t("svcSearch"), "", items, searchKind, { i -> if (i < 3) searchInput(i) }))
+        if (any) acts.add(S.t("histClear") to {
+            for (l in Storage.findHist.values) l.clear()
+            Storage.save(this)
+            AppLog.i("UI", "search history cleared")
+        })
+        acts.add(S.t("cancel") to {})
+        showPopup(Popup("search kind", S.t("svcSearch"), "", acts.map { PopItem(it.first) }, if (epg) searchKind else 0, { acts[it].second() }))
+    }
+
+    // 1.6.0: search history / история поиска
+    private fun histAdd(kind: Int, q: String, days: Int) {
+        val l = Storage.findHist[when (kind) { 1 -> "title"; 2 -> "desc"; else -> "chan" }] ?: return
+        val n = TextUtil.norm(q)
+        l.removeAll { TextUtil.norm(it.q) == n }
+        l.add(0, Storage.Hist(q, if (kind == 0) 0 else days))
+        while (l.size > 10) l.removeAt(l.size - 1)
+        Storage.save(this)
+    }
+
+    // 1.6.0: programme results after the guide was refreshed (or a guide shift changed): titles are
+    // searched again silently; description results (the file is not read again over the network)
+    // are linked to the new guide, the vanished ones are marked; "Results from the previous guide".
+    // 1.6.0: результаты поиска передач после обновления программы (или смены сдвига): по названиям —
+    // молча ищем заново; в описаниях (файл через сеть заново не читаем) — передачи связываются
+    // с новой программой, исчезнувшие помечаются; «Результаты от прежней программы».
+    private fun refreshFind(force: Boolean) {
+        val cat = searchCat ?: return
+        val progs = cat.progs ?: return
+        if (ui.epgState != "ready" || Epg.byKey.isEmpty()) return
+        if (!force && findSrc === Epg.byKey) return
+        val changed = findSrc !== Epg.byKey
+        findSrc = Epg.byKey
+        val viewing = nav.shown?.id == Catalog.SEARCH && nav.column == Pane.CHANNELS
+        val keepCh = if (viewing) nav.shown?.channels?.getOrNull(nav.chanSel) else null
+        val keepS = if (viewing) nav.shown?.progs?.getOrNull(nav.chanSel)?.file()?.s else null
+        if (searchKind == 1) {
+            val n = findTitles(searchQuery, searchDays)
+            AppLog.i("UI", "search recount: " + (n?.channels?.size ?: 0))
+            if (n != null) searchCat = n else ui.findGone = progs.toSet()
+        } else {
+            val gone = HashSet<Prog>()
+            val out = progs.mapIndexed { i, p ->
+                val ch = cat.channels[i]
+                val raw = p.file()
+                Epg.list(ch).firstOrNull { it.file().s == raw.s && it.t == raw.t } ?: Epg.shifted(raw, Epg.shiftOf(ch)).also { if (changed) gone.add(it) }
+            }
+            searchCat = Category(cat.id, cat.title, cat.channels, progs = out, countText = cat.countText)
+            if (changed) ui.findOld = true
+            ui.findGone = gone
+            AppLog.i("UI", "search desc: results linked to the new " + (if (changed) "guide" else "shift") + ", gone " + gone.size)
+        }
+        rebuildRows(reset = false)
+        if (keepCh != null && nav.shown?.id == Catalog.SEARCH) {
+            val sc = nav.shown
+            val at = sc?.channels?.indices?.firstOrNull { sameChannel(sc.channels[it], keepCh) && sc.progs?.getOrNull(it)?.file()?.s == keepS }
+            if (at != null) nav.setChanSel(at)
+        }
+        refresh()
     }
 
     // Programmes and descriptions: "Next" instead of OK, then the depth window (1.5.0).
@@ -1752,8 +1911,8 @@ class MainActivity : ComponentActivity(), NavHost {
         val rx = TextUtil.findRegex(q) ?: return null
         val now = System.currentTimeMillis()
         val all = ArrayList<Pair<Channel, Prog>>()
-        for ((key, v) in searchFrom(days)) {
-            val list = Epg.byKey[key] ?: continue
+        for ((_, v) in searchFrom(days)) {
+            val list = Epg.list(v.first)        // 1.6.0: with the guide shift / со сдвигом программы
             for (p in list) if (p.e > v.second && p.s < now + Epg.DAY && rx.containsMatchIn(p.t)) all.add(v.first to p)
         }
         return resultCategory(1, q, all, all.size)
@@ -1775,6 +1934,7 @@ class MainActivity : ComponentActivity(), NavHost {
     // Ничего не найдено = окно, прежние результаты остаются.
     private fun runSearch(q: String) {
         if (TextUtil.findRegex(q) == null) return
+        histAdd(0, q, 0)
         val cat = makeSearch(0, q)
         AppLog.i("UI", "search channels: " + q.length + " characters -> " + (cat?.channels?.size ?: 0))
         showResults(0, q, 0, cat)
@@ -1790,6 +1950,9 @@ class MainActivity : ComponentActivity(), NavHost {
         searchQuery = q
         searchDays = days
         searchCat = cat
+        findSrc = Epg.byKey
+        ui.findOld = false
+        ui.findGone = emptySet()
         rebuildRows(reset = false)
         nav.openCategory(Catalog.SEARCH, null)
     }
@@ -1797,6 +1960,7 @@ class MainActivity : ComponentActivity(), NavHost {
     // Programmes (from memory) or descriptions (the whole file again over the network, 1.5.0).
     // Передачи (из памяти) или описания (весь файл заново через сеть, 1.5.0).
     private fun runFind(kind: Int, q: String, days: Int) {
+        histAdd(kind, q, days)
         if (ui.epgState != "ready" && ui.epgState != "loading") {
             showMessage("search", S.t("findTitle"), S.t(when (ui.epgState) { "nolink" -> "epgNoSource"; "error" -> "epgError"; else -> "epgLoading" }))
             return
@@ -1848,9 +2012,10 @@ class MainActivity : ComponentActivity(), NavHost {
             val all = ArrayList<Pair<Channel, Prog>>()
             for ((key, p) in res.found) {
                 val ch = from[key]?.first ?: continue
-                val mem = Epg.byKey[key]?.firstOrNull { it.s == p.s }
+                // 1.6.0: the file has times without the guide shift / в файле время без сдвига
+                val mem = Epg.list(ch).firstOrNull { it.file().s == p.s }
                 if (mem != null && !Epg.hasDesc(mem)) Epg.putDesc(mem, p.d)
-                all.add(ch to (mem ?: p))
+                all.add(ch to (mem ?: Epg.shifted(p, Epg.shiftOf(ch))))
             }
             if (res.stopped && all.isEmpty()) {
                 showMessage("search", S.t("findDesc"), S.t("findStopped"))
@@ -1885,18 +2050,59 @@ class MainActivity : ComponentActivity(), NavHost {
         val acts = ArrayList<Pair<String, () -> Unit>>()
         val now = System.currentTimeMillis()
         val cur = Epg.now(ch, now)
-        if (cur != null) acts.add(S.t("ctxDesc") to { showDescription(ch, cur) })
+        // 1.6.0: "Description" first, "Add to Favorites" second / «Описание» — первым, «В избранное» — вторым
+        acts.add(S.t("ctxDesc") to { if (cur != null) showDescription(ch, cur) else showMessage("description", ch.name, S.t("noDesc")) })
+        if (ch.name in Storage.favorites) acts.add(S.t("ctxFavRemove") to { toggleFavorite(ch) })
+        else if (Protection.general(ch.group)) acts.add(S.t("ctxFavAdd") to { toggleFavorite(ch) })
         if (Epg.list(ch).isNotEmpty()) acts.add(S.t("ctxGuide") to { nav.showGuide() })
         if (cur != null && Catchup.covers(archInfo(ch), cur.s / 1000, now / 1000)) {
             acts.add(S.t("ctxFromStart") to { startArchive(ch, cur) })
         }
-        if (ch.name in Storage.favorites) acts.add(S.t("ctxFavRemove") to { toggleFavorite(ch) })
-        else if (Protection.general(ch.group)) acts.add(S.t("ctxFavAdd") to { toggleFavorite(ch) })
+        val sh = Epg.shiftOf(ch)
+        acts.add(S.t("ctxShift") + (if (sh != 0L) ": " + fmtShift(sh) else "") to { shiftWindow(ch, 0) })
         if (!ownGroup && Protection.viewable(ch.group)) {
             acts.add(S.t("ctxGoGroup") to { nav.openCategory(Catalog.groupId(ch.group), ch) })
         }
         acts.add(S.t("cancel") to {})
         showPopup(Popup("channel menu", ch.name, "", acts.map { PopItem(it.first) }, 0, { acts[it].second() }))
+    }
+
+    // ---------- 1.6.0: guide shift of a channel / сдвиг программы канала ----------
+
+    private fun fmtShift(ms: Long): String {
+        val h = ms / 3600_000.0
+        val t = if (ms % 3600_000L == 0L) (ms / 3600_000L).toString() else "%.1f".format(Locale.US, h)
+        return (if (ms > 0) "+" else "") + t + " " + S.t("hourShort")
+    }
+
+    // Our window: +1 / -1 hour / no shift / as in the playlist. Every step works at once and the
+    // window opens again (the cursor on the same item) — the programme "now" is seen at once.
+    // Своё окно: +1 / -1 час / без сдвига / как в плейлисте. Каждый шаг применяется сразу, окно
+    // открывается снова (курсор на том же пункте) — сразу видно, какая передача теперь «сейчас».
+    private fun shiftWindow(ch: Channel, focus: Int) {
+        val ms = Epg.shiftOf(ch)
+        val p = Epg.now(ch, System.currentTimeMillis())
+        val msg = S.t("shiftMsg") + "\n\n" + (if (p != null) S.t("shiftNow").replace("{p}", TimeText.hm(p.s) + " – " + TimeText.hm(p.e) + "  " + p.t) else S.t("shiftNoProg"))
+        val acts = ArrayList<Pair<String, () -> Unit>>()
+        acts.add(S.t("shiftPlus") to { setShift(ch, minOf(12 * 3600_000L, ms + 3600_000L)); shiftWindow(ch, 0) })
+        acts.add(S.t("shiftMinus") to { setShift(ch, maxOf(-12 * 3600_000L, ms - 3600_000L)); shiftWindow(ch, 1) })
+        acts.add(S.t("shiftZero") to { setShift(ch, 0L); shiftWindow(ch, 2) })
+        if (ch.tvgShift != 0L && Storage.shifts.containsKey(ch.name)) {
+            acts.add(S.t("shiftPl").replace("{v}", fmtShift(ch.tvgShift)) to { setShift(ch, null); shiftWindow(ch, 3) })
+        }
+        acts.add(S.t("shiftDone") to {})
+        showPopup(Popup("guide shift", ch.name + " · " + S.t("ctxShift") + ": " + fmtShift(ms), msg, acts.map { PopItem(it.first) }, focus, { acts[it].second() }))
+    }
+
+    // ms null = as in the playlist. Equal to tvg-shift (or 0 without it) — no own shift is kept.
+    // ms null — как в плейлисте. Равный tvg-shift (или 0 без него) — свой сдвиг не хранится.
+    private fun setShift(ch: Channel, ms: Long?) {
+        if (ms == null || ms == ch.tvgShift) Storage.shifts.remove(ch.name)
+        else Storage.shifts[ch.name] = ms / 3600_000.0
+        Storage.save(this)
+        AppLog.i("UI", "guide shift #" + ch.n + ": " + fmtShift(Epg.shiftOf(ch)))
+        refreshFind(true)
+        epgChanged()
     }
 
     private fun toggleFavorite(ch: Channel) {

@@ -30,7 +30,11 @@ import java.util.zip.GZIPInputStream
 // cid = the channel id in the file.
 // s, e = начало и конец, мс UTC; d = короткое описание; off = место в файле (-1 = нет);
 // cid = id канала в файле.
-class Prog(val s: Long, val e: Long, val t: String, val d: String, val off: Long, val cid: String)
+// raw (1.6.0) = the same programme with the time of the file, when this one is shifted by the
+// guide shift of the channel / та же передача со временем файла, если эта сдвинута
+class Prog(val s: Long, val e: Long, val t: String, val d: String, val off: Long, val cid: String, val raw: Prog? = null) {
+    fun file(): Prog = raw ?: this
+}
 
 class EpgStats {
     var bytes = 0L
@@ -386,21 +390,32 @@ object Epg {
     // Полные описания, уже прочитанные из файла: "cid|начало" -> текст.
     private val descCache = HashMap<String, String>()
 
+    // 1.6.0: the guide shift of a channel, ms (own shift or tvg-shift; set by the app).
+    // 1.6.0: сдвиг программы канала, мс (свой или tvg-shift; задаёт приложение).
+    @Volatile var shiftOf: (Channel) -> Long = { 0L }
+    private class Shifted(val src: List<Prog>, val ms: Long, val out: List<Prog>)
+    private val shCache = HashMap<String, Shifted>()
+
+    fun shifted(p: Prog, ms: Long): Prog = if (ms == 0L) p else Prog(p.s + ms, p.e + ms, p.t, p.d, p.off, p.cid, p.file())
+
+    private fun dk(p: Prog): String = p.cid + "|" + p.file().s
+
     fun clear() {
         byKey = emptyMap(); url = ""; loadedAt = 0L; gz = false; charset = "UTF-8"; ranges = true; channelsWith = 0; fileSize = 0L
         synchronized(descCache) { descCache.clear() }
+        synchronized(shCache) { shCache.clear() }
     }
 
     // The description of a programme: what was read from the file, else the short one in memory.
     // Описание передачи: прочитанное из файла, иначе краткое из памяти.
-    fun descOf(p: Prog): String = synchronized(descCache) { descCache[p.cid + "|" + p.s] } ?: p.d
+    fun descOf(p: Prog): String = synchronized(descCache) { descCache[dk(p)] } ?: p.d
 
-    fun hasDesc(p: Prog): Boolean = p.d.isNotEmpty() || synchronized(descCache) { descCache.containsKey(p.cid + "|" + p.s) }
+    fun hasDesc(p: Prog): Boolean = p.d.isNotEmpty() || synchronized(descCache) { descCache.containsKey(dk(p)) }
 
     fun putDesc(p: Prog, d: String) {
         synchronized(descCache) {
             if (descCache.size > 2000) descCache.clear()
-            descCache[p.cid + "|" + p.s] = d
+            descCache[dk(p)] = d
         }
     }
 
@@ -434,7 +449,20 @@ object Epg {
         return out
     }
 
-    fun list(ch: Channel): List<Prog> = byKey[EpgText.key(ch)] ?: emptyList()
+    // 1.6.0: with the guide shift of the channel (copies with raw = the programme of the file)
+    // 1.6.0: со сдвигом программы канала (копии, raw — передача из файла)
+    fun list(ch: Channel): List<Prog> {
+        val base = byKey[EpgText.key(ch)] ?: return emptyList()
+        val ms = shiftOf(ch)
+        if (ms == 0L || base.isEmpty()) return base
+        synchronized(shCache) {
+            val c = shCache[ch.name]
+            if (c != null && c.src === base && c.ms == ms) return c.out
+            val out = base.map { Prog(it.s + ms, it.e + ms, it.t, it.d, it.off, it.cid, it) }
+            shCache[ch.name] = Shifted(base, ms, out)
+            return out
+        }
+    }
 
     // The index of the programme on air, or -1 / Номер передачи в эфире или -1
     fun nowIndex(list: List<Prog>, now: Long): Int {
@@ -709,6 +737,7 @@ object Epg {
     // Полное описание: ~18 КБ вокруг места передачи через HTTP Range; проверяются начало, канал
     // и название. null = не вышло (остаётся короткое).
     fun fullDesc(p: Prog): String? {
+        p.raw?.let { return fullDesc(it) }     // 1.6.0: the file knows the time without the shift
         if (gz || !ranges || p.off < 0 || url.isEmpty()) return null
         val a = maxOf(0L, p.off - 2048)
         val c = open(url, "bytes=" + a + "-" + (a + 18431))

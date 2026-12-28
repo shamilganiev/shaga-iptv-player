@@ -311,6 +311,8 @@ body.has-video #browser {
 .b-sub { color: var(--muted); font-size: 28px; margin-top: 4px; }
 .b-status { max-width: 640px; font-size: 28px; color: var(--muted); text-align: right; }
 .b-status.err { color: var(--error); }
+/* 1.6.0: цель перемотки — до OK */
+.b-status.seek { color: var(--amber); font-weight: 600; max-width: 900px; white-space: pre-line; }
 
 /* Ввод номера канала — цифры, как на табло тюнера */
 #numosd {
@@ -548,6 +550,8 @@ body.has-video #settings { background: rgba(20,28,46,.96); }
 .p-row { padding: 0 18px; font-size: 25px; }
 .p-row.more .p-title { color: var(--amber); }
 .p-row.head .p-title { color: var(--muted); }
+/* 1.5.2: служебные строки — на всю ширину (было обрезано: «… 3 д…») */
+.p-row.more .p-time, .p-row.head .p-time { display: none; }
 .vrow.focus.p-row.more .p-title { color: var(--ink); }
 .p-row .p-time { width: 220px; flex-shrink: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
 .p-row .p-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

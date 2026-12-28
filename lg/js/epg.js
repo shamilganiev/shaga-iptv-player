@@ -78,11 +78,13 @@ var EPG = {
     var t0 = Date.now();
     var p = this.cacheP = Cache.getKey('epg').then(function (c) {
       if (self.url !== url || self.state === 'ready') return false;
-      // v5 (1.5.0): старые дни у каналов с архивом, описания — только у текущей и следующей
-      if (!c || c.url !== url || !c.byKey || c.v !== 5) return false;
+      // v6 (1.5.2): копия по столбцам (см. packCopy); v5 1.5.0 — 290 тыс. записей, чтение 7 с
+      if (!c || c.url !== url || !c.cols || c.v !== 6) return false;
       var age = Date.now() - c.loadedAt;
       if (age >= self.MAX_AGE_MS) { Log.info('EPG: сохранённая копия старше 24 ч, не используется'); return false; }
-      self.byKey = c.byKey;
+      var tu = Date.now();
+      self.byKey = self.unpackCopy(c.cols);
+      Log.info('EPG: копия развёрнута за ' + (Date.now() - tu) + ' мс');
       self.stats = c.stats;
       self.ranges = c.ranges !== false;
       self.chanPos = c.chanPos || {};
@@ -172,9 +174,45 @@ var EPG = {
 
   saveCopy: function () {
     var t0 = Date.now(), url = this.url;
-    Cache.setKey('epg', { v: 5, back: this.back, url: url, loadedAt: this.loadedAt, byKey: this.byKey, stats: this.stats, ranges: this.ranges, chanPos: this.chanPos, size: this.fileSize }).then(function () {
+    Cache.setKey('epg', { v: 6, back: this.back, url: url, loadedAt: this.loadedAt, cols: this.packCopy(this.byKey), stats: this.stats, ranges: this.ranges, chanPos: this.chanPos, size: this.fileSize }).then(function () {
       Log.info('EPG: копия сохранена за ' + (Date.now() - t0) + ' мс');
     });
+  },
+
+  // 1.5.2: копия по столбцам: у канала — массивы начал, длительностей, названий и мест в файле,
+  // описания — только у тех, где есть ({ номер: текст }). IndexedDB копирует несколько массивов
+  // на канал гораздо быстрее, чем 290 тыс. отдельных записей.
+  packCopy: function (byKey) {
+    var out = {};
+    Object.keys(byKey).forEach(function (k) {
+      var l = byKey[k], c = { s: [], l: [], t: [], o: [], d: {}, c: null, cs: null };
+      for (var i = 0; i < l.length; i++) {
+        var p = l[i];
+        c.s.push(p.s); c.l.push(p.e - p.s); c.t.push(p.t); c.o.push(p.o == null ? -1 : p.o);
+        if (p.d) c.d[i] = p.d;
+        if (i === 0) c.c = p.c == null ? null : p.c;
+        else if ((p.c == null ? null : p.c) !== c.c && !c.cs) { c.cs = l.map(function (x) { return x.c == null ? null : x.c; }); }
+      }
+      out[k] = c;
+    });
+    return out;
+  },
+
+  unpackCopy: function (cols) {
+    var out = {};
+    Object.keys(cols).forEach(function (k) {
+      var c = cols[k], n = c.s.length, l = new Array(n);
+      for (var i = 0; i < n; i++) {
+        var p = { s: c.s[i], e: c.s[i] + c.l[i], t: c.t[i] };
+        if (c.o[i] >= 0) p.o = c.o[i];
+        var cid = c.cs ? c.cs[i] : c.c;
+        if (cid != null) p.c = cid;
+        if (c.d[i]) p.d = c.d[i];
+        l[i] = p;
+      }
+      out[k] = l;
+    });
+    return out;
   },
 
   scheduleRefresh: function (meta, channels, ms) {
@@ -411,7 +449,38 @@ var EPG = {
   },
 
   // ---------- Запросы ----------
-  list: function (ch) { return this.byKey[this.key(ch)] || null; },
+  // 1.6.0: передачи канала со сдвигом программы канала (свой сдвиг или tvg-shift).
+  // Сдвинутая передача — Object.create(исходной): s/e свои, остальное (название, описание,
+  // место в файле) читается из исходной; raw — исходная (время как в файле).
+  _sh: {},
+  list: function (ch) {
+    var l = this.byKey[this.key(ch)] || null, ms = this.shiftMs(ch);
+    if (!l || !ms) return l;
+    var c = this._sh[ch.name];
+    if (c && c.src === l && c.n === l.length && c.ms === ms) return c.out;
+    var out = new Array(l.length);
+    for (var i = 0; i < l.length; i++) {
+      var q = Object.create(l[i]);
+      q.s = l[i].s + ms; q.e = l[i].e + ms; q.raw = l[i];
+      out[i] = q;
+    }
+    this._sh[ch.name] = { src: l, n: l.length, ms: ms, out: out };
+    return out;
+  },
+
+  // 1.6.0: сдвиг программы канала, часы: свой (меню канала) важнее tvg-shift из плейлиста
+  shiftOf: function (ch) {
+    var u = Config.d.shifts && Config.d.shifts[ch.name];
+    if (u != null) return u;
+    return ch.tvgShift || 0;
+  },
+  shifted: function (p, ms) {
+    if (!ms || !p) return p;
+    var q = Object.create(p);
+    q.s = p.s + ms; q.e = p.e + ms; q.raw = p;
+    return q;
+  },
+  shiftMs: function (ch) { return ch ? Math.round(this.shiftOf(ch) * 3600000) : 0; },
 
   // Текущая передача и индекс в списке
   nowIdx: function (ch) {
@@ -525,6 +594,7 @@ var EPG = {
   // сдвиг), и понятно, раньше цель или позже (порядок каналов в файле сохраняется, передачи идут
   // по времени). До 10 запросов / 6 с.
   fullDesc: function (p) {
+    if (p.raw) return this.fullDesc(p.raw);   // 1.6.0: сдвинутая передача — ищем исходную
     var self = this, short = { d: p.d || '', src: 'memory', why: '' };
     if (!this.ranges) { short.why = 'сервер не отдаёт куски файла'; return Promise.resolve(short); }
     if (p.o == null) { short.why = 'нет места в файле'; return Promise.resolve(short); }

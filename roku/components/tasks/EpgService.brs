@@ -31,11 +31,13 @@ sub epgLoop()
     m.top.observeField("nextReq", m.port)
     m.top.observeField("descReq", m.port)
     m.top.observeField("findReq", m.port)
+    m.top.observeField("atReq", m.port)
     m.rangesOk = false      ' the server gives byte ranges / сервер отдаёт куски файла
     m.chanPos = {}          ' order of channels in the file / порядок каналов в файле
     m.fileSize = 0
     m.url = ""
     m.keys = {}
+    m.shift = {}            ' 1.6.0: channel key -> guide shift, seconds / сдвиг программы канала
     m.depth = {}            ' 1.5.0: channel key -> archive days / глубина архива канала
     m.loadedBack = 0        ' seconds back kept by the last parse / сколько секунд назад сохранил разбор
     m.scanning = false      ' description search reads the file / поиск в описаниях читает файл
@@ -76,6 +78,14 @@ end sub
 sub handleEvent(msg as object)
     f = msg.getField()
     if f = "cmd" then
+        ' 1.6.0: a new shift map is applied at once, even during a download
+        ' 1.6.0: новая карта сдвигов применяется сразу, даже во время загрузки
+        c = msg.getData()
+        if c <> invalid and c.action = "shift" then
+            setShift(c.shift)
+            if m.loadedAt > 0 then publishNow()
+            return
+        end if
         if m.loading then
             c = msg.getData()
             ' Manual refresh of the same link while it is already downloading: nothing to do
@@ -98,7 +108,46 @@ sub handleEvent(msg as object)
     else if f = "findReq" then
         if m.scanning then return      ' one search at a time / один поиск за раз
         answerFind(msg.getData())
+    else if f = "atReq" then
+        answerAt(msg.getData())
     end if
+end sub
+
+' 1.6.0: guide shift of channels. All times given to the scene are shifted (real broadcast
+' time); times coming from the scene are turned back to the file's time.
+' 1.6.0: сдвиг программы каналов. Все времена для сцены — со сдвигом (настоящее время эфира);
+' времена от сцены переводятся обратно во время файла.
+sub setShift(map as dynamic)
+    m.shift = {}
+    if map <> invalid then m.shift = map
+end sub
+
+function shOf(key as string) as integer
+    v = m.shift[key]
+    if v = invalid then return 0
+    return v
+end function
+
+' 1.6.0: the programme on air at time t (full-screen seek): { key, t, id } -> { key, t, id, item }
+' 1.6.0: передача в момент t (перемотка на полном экране)
+sub answerAt(q as dynamic)
+    if q = invalid or q.key = invalid then return
+    ans = { key: q.key, t: q.t, id: q.id, item: invalid }
+    fid = m.keyToFile[q.key]
+    if fid <> invalid then
+        pr = m.progs[fid]
+        sh = shOf(q.key)
+        tr = q.t - sh
+        if pr <> invalid then
+            for k = 0 to pr.s.Count() - 1
+                if pr.s[k] <= tr and tr < pr.e[k] then
+                    ans.item = { s: pr.s[k] + sh, e: pr.e[k] + sh, t: pr.t[k] }
+                    exit for
+                end if
+            end for
+        end if
+    end if
+    m.top.atAns = ans
 end sub
 
 ' Between chunks: answer the scene without waiting for the whole file
@@ -115,6 +164,7 @@ sub handleCmd(c as dynamic)
     if c = invalid or c.action <> "load" then return
     m.keys = c.keys
     if m.keys = invalid then m.keys = {}
+    setShift(c.shift)
     m.depth = c.depth
     if m.depth = invalid then m.depth = {}
     m.url = c.url
@@ -688,9 +738,10 @@ sub publishNow()
     for each key in m.keyToFile
         pr = m.progs[m.keyToFile[key]]
         if pr <> invalid then
-            i = currentIndex(pr, now)
-            if i >= 0 and pr.s[i] <= now then
-                map[key] = pr.s[i].ToStr() + "|" + pr.e[i].ToStr() + "|" + pr.t[i]
+            sh = shOf(key)
+            i = currentIndex(pr, now - sh)
+            if i >= 0 and pr.s[i] <= now - sh then
+                map[key] = (pr.s[i] + sh).ToStr() + "|" + (pr.e[i] + sh).ToStr() + "|" + pr.t[i]
             end if
         end if
     end for
@@ -709,15 +760,16 @@ sub answerList(q as dynamic)
     if from <= 0 then from = CreateObject("roDateTime").AsSeconds() - 86400
     items = []
     more = false
+    sh = shOf(key)
     fid = m.keyToFile[key]
     if fid <> invalid then
         pr = m.progs[fid]
         if pr <> invalid then
             for k = 0 to pr.s.Count() - 1
-                if pr.e[k] <= from then
+                if pr.e[k] + sh <= from then
                     more = true
                 else
-                    items.push({ s: pr.s[k], e: pr.e[k], t: pr.t[k], d: pr.d[k] })
+                    items.push({ s: pr.s[k] + sh, e: pr.e[k] + sh, t: pr.t[k], d: pr.d[k] })
                 end if
             end for
         end if
@@ -729,13 +781,14 @@ end sub
 sub answerNext(q as dynamic)
     if q = invalid or q.key = invalid then return
     ans = { key: q.key, s: q.s, item: invalid }
+    sh = shOf(q.key)
     fid = m.keyToFile[q.key]
     if fid <> invalid then
         pr = m.progs[fid]
         if pr <> invalid then
             for k = 0 to pr.s.Count() - 1
-                if pr.s[k] >= q.s - 60 then
-                    ans.item = { s: pr.s[k], e: pr.e[k], t: pr.t[k] }
+                if pr.s[k] + sh >= q.s - 60 then
+                    ans.item = { s: pr.s[k] + sh, e: pr.e[k] + sh, t: pr.t[k] }
                     exit for
                 end if
             end for
@@ -751,13 +804,14 @@ sub answerDetail(key as dynamic)
     if fid <> invalid then
         pr = m.progs[fid]
         if pr <> invalid then
+            sh = shOf(key)
             now = CreateObject("roDateTime").AsSeconds()
-            i = currentIndex(pr, now)
+            i = currentIndex(pr, now - sh)
             if i >= 0 then
                 last = i + 8
                 if last > pr.s.Count() - 1 then last = pr.s.Count() - 1
                 for k = i to last
-                    items.push({ s: pr.s[k], e: pr.e[k], t: pr.t[k], d: pr.d[k] })
+                    items.push({ s: pr.s[k] + sh, e: pr.e[k] + sh, t: pr.t[k], d: pr.d[k] })
                 end for
             end if
         end if
@@ -778,10 +832,11 @@ sub answerDesc(q as dynamic)
     fid = m.keyToFile[q.key]
     pr = invalid
     if fid <> invalid then pr = m.progs[fid]
+    rs = q.s - shOf(q.key)      ' 1.6.0: time in the file / время в файле
     k = -1
     if pr <> invalid then
         for i = 0 to pr.s.Count() - 1
-            if pr.s[i] = q.s then
+            if pr.s[i] = rs then
                 k = i
                 exit for
             end if
@@ -795,7 +850,7 @@ sub answerDesc(q as dynamic)
     ans.d = pr.d[k]
     ' 1.5.0: the column under the video asks by itself; a failed programme is not asked again
     ' 1.5.0: колонка под видео спрашивает сама; неудачную передачу больше не спрашиваем
-    tk = fid + "|" + q.s.ToStr()
+    tk = fid + "|" + rs.ToStr()
     if q.DoesExist("auto") and (ans.d <> "" or m.descTried.DoesExist(tk)) then
         m.top.descAns = ans
         return
@@ -808,7 +863,7 @@ sub answerDesc(q as dynamic)
     else if o < 0 then
         ans.why = "no place in the file"
     else
-        full = fetchDesc(o, q.s, pr.t[k], fid)
+        full = fetchDesc(o, rs, pr.t[k], fid)
         if full.ok then
             ans.d = full.d
             ans.src = "network"
@@ -984,6 +1039,10 @@ end function
 ' прошедшие (по времени), в эфире, будущие (по времени).
 sub answerFind(q as dynamic)
     if q = invalid or q.q = invalid then return
+    if q.kind = "relink" then
+        answerRelink(q)
+        return
+    end if
     t0 = CreateObject("roTimespan")
     ans = { q: q.q, kind: q.kind, total: 0, items: [], err: "", stopped: false }
     rx = buildFindRegex(q.q)
@@ -1048,12 +1107,44 @@ sub answerFind(q as dynamic)
     m.top.findAns = ans
 end sub
 
+' 1.6.0: description results after a refresh of the guide or a shift change: find every result
+' in the guide by its time in the file and title -> { s, e, ok } with the current shift
+' 1.6.0: результаты поиска в описаниях после обновления программы или смены сдвига: каждую
+' передачу ищем в программе по времени в файле и названию -> { s, e, ok } с текущим сдвигом
+sub answerRelink(q as object)
+    out = []
+    found = 0
+    for each it in q.items
+        sh = shOf(it.key)
+        n = { s: it.r + sh, e: it.r + sh + 1800, ok: false }
+        fid = m.keyToFile[it.key]
+        pr = invalid
+        if fid <> invalid then pr = m.progs[fid]
+        if pr <> invalid then
+            for k = 0 to pr.s.Count() - 1
+                if pr.s[k] = it.r and pr.t[k] = it.t then
+                    n = { s: pr.s[k] + sh, e: pr.e[k] + sh, ok: true }
+                    found = found + 1
+                    exit for
+                end if
+            end for
+        end if
+        out.push(n)
+    end for
+    dbg("EPG", "relink: " + found.ToStr() + " of " + out.Count().ToStr() + " still in the guide")
+    m.top.findAns = { q: q.q, kind: "relink", total: out.Count(), items: out, err: "", stopped: false }
+end sub
+
 function iifs(c as boolean, a as string, b as string) as string
     if c then return a
     return b
 end function
 
 function findItem(key as string, s as integer, e as integer, t as string, d as string, now as integer) as object
+    r = s               ' 1.6.0: time in the file / время в файле
+    sh = shOf(key)
+    s = s + sh
+    e = e + sh
     cat = 2
     if e <= now then
         cat = 0
@@ -1063,7 +1154,7 @@ function findItem(key as string, s as integer, e as integer, t as string, d as s
     dist = s - now
     if dist < 0 then dist = -dist
     if cat = 1 then dist = 0
-    return { key: key, s: s, e: e, t: t, d: d, cat: cat, dist: dist, ord: cat * 10000000 + (s - now + 4000000) }
+    return { key: key, s: s, e: e, r: r, t: t, d: d, cat: cat, dist: dist, ord: cat * 10000000 + (s - now + 4000000) }
 end function
 
 ' 1.5.0: descriptions are not kept in memory, so the file is read again over the network in

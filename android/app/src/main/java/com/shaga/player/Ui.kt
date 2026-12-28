@@ -106,6 +106,10 @@ class UiState {
     var archive by mutableStateOf<Prog?>(null)  // the programme played from the archive / передача из архива
     var posText by mutableStateOf("")      // position in full screen (archive, file) / позиция на полном экране
     var posFrac by mutableStateOf(-1f)
+    var seekText by mutableStateOf("")     // 1.6.0: the seek target until OK / цель перемотки до OK
+    var whereText by mutableStateOf("")    // 1.6.0: "Live" / "Archive: -0:45:34" / где показ
+    var findOld by mutableStateOf(false)   // 1.6.0: results from the previous guide / результаты от прежней программы
+    var findGone by mutableStateOf<Set<Prog>>(emptySet())   // 1.6.0: no longer in the guide / больше нет в программе
     var playMsg by mutableStateOf("")       // a message instead of the usual error / сообщение вместо обычной ошибки
     var needDesc: (Prog) -> Unit = {}      // read the description from the file / прочитать описание из файла
     var popup by mutableStateOf<Popup?>(null)
@@ -406,7 +410,7 @@ private fun MainScreen(
                         Spacer(Modifier.width(10.dp))
                         ChannelsColumn(
                             Modifier.weight(0.40f).fillMaxHeight(), nav, tick, channels, ui.minute,
-                            backTitle = "", emptyText = emptyText
+                            backTitle = "", emptyText = emptyText, gone = ui.findGone
                         )
                         Spacer(Modifier.width(10.dp))
                         ThirdColumn(Modifier.weight(0.33f).fillMaxHeight(), ui, nav, tick, channels, phone = false)
@@ -421,7 +425,7 @@ private fun MainScreen(
                 } else {
                     ChannelsColumn(
                         Modifier.fillMaxWidth().weight(1f), nav, tick, channels, ui.minute,
-                        backTitle = shown?.title ?: "", emptyText = emptyText
+                        backTitle = shown?.title ?: "", emptyText = emptyText, gone = ui.findGone
                     )
                 }
             }
@@ -491,7 +495,7 @@ private fun GroupsColumn(modifier: Modifier, nav: Nav, tick: Int, onTap: (Int) -
 @Composable
 private fun ChannelsColumn(
     modifier: Modifier, nav: Nav, tick: Int, channels: List<Channel>, now: Long,
-    backTitle: String, emptyText: String
+    backTitle: String, emptyText: String, gone: Set<Prog> = emptySet()
 ) {
     if (tick < 0) return
     val sel = nav.chanSel
@@ -560,7 +564,9 @@ private fun ChannelsColumn(
                                     found.e <= now -> Ui.Past
                                     else -> Ui.Future
                                 }
-                                Label(TimeText.when_(found.s, now), color = c, size = 14, maxLines = 1)
+                                // 1.6.0: no longer in the guide / больше нет в программе
+                                if (found in gone) Label(S.t("findGone"), color = if (look.fg == Ui.Ink) Ui.Ink else Ui.Error, size = 14, maxLines = 1)
+                                else Label(TimeText.when_(found.s, now), color = c, size = 14, maxLines = 1)
                             } else {
                                 // The programme on air and a thin progress bar / Передача в эфире и тонкая полоска
                                 val p = Epg.now(ch, now)
@@ -616,6 +622,9 @@ private fun ThirdColumn(modifier: Modifier, ui: UiState, nav: Nav, tick: Int, ch
         } else if (found != null && nav.column == Pane.CHANNELS) {
             val ch = channels.getOrNull(nav.chanSel)
             ColumnHeader(ch?.name ?: "")
+            // 1.6.0: notes about the old guide / пометки о прежней программе
+            if (found in ui.findGone) Label(S.t("findGone"), modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Ui.Error, size = 15)
+            else if (ui.findOld) Label(S.t("findOld"), modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Ui.Muted, size = 15)
             if (ch != null) {
                 val list = Epg.list(ch)
                 GuideList(list, maxOf(0, list.indexOfFirst { it.s == found.s }), false, now, ui.archive, sameChannel(ch, playing)) { _, _ -> }
@@ -675,6 +684,7 @@ private fun GuideList(
             val text = when (p.s) {
                 Nav.MORE -> S.t("loadMoreHint")
                 Nav.HEAD -> S.t("archStartHint")
+                Nav.GAP -> S.t("archGapHint")
                 else -> TimeText.dayPrefix(p.s, now) + TimeText.hm(p.s) + " – " + TimeText.hm(p.e) + "  " + p.t
             }
             Label(
@@ -829,7 +839,12 @@ private fun PopupWindow(p: Popup, tick: Int, onTap: (Int) -> Unit, onOutside: ()
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+            // 1.6.0: the list follows the cursor (the search menu can be long with the history)
+            // 1.6.0: список идёт за курсором (меню поиска с историей бывает длинным)
+            val itemsScroll = rememberScrollState()
+            val rowPx = with(LocalDensity.current) { 46.dp.roundToPx() }
+            LaunchedEffect(sel, p) { itemsScroll.animateScrollTo(maxOf(0, (sel - 4) * rowPx)) }
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(itemsScroll)) {
                 for (i in p.items.indices) {
                     val it = p.items[i]
                     val on = i == sel
@@ -978,7 +993,7 @@ private fun FullscreenOverlay(ch: Channel, ui: UiState, infoTick: Int) {
     val p = arch ?: Epg.now(ch, now)
     Box(Modifier.fillMaxSize()) {
         PlayStatus(ui.playState, ui.playMsg, Modifier.align(Alignment.Center))
-        if (showInfo || ui.playState == PlayState.ENDED) {
+        if (showInfo || ui.playState == PlayState.ENDED || ui.seekText.isNotEmpty()) {
             Column(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth()
                     .background(Ui.Shade)
@@ -1009,6 +1024,14 @@ private fun FullscreenOverlay(ch: Channel, ui: UiState, infoTick: Int) {
                         Spacer(Modifier.width(14.dp))
                         Bar(ui.posFrac, false, Modifier.weight(1f))
                     }
+                }
+                // 1.6.0: the seek target (until OK) or where the show is / цель перемотки или где показ
+                if (ui.seekText.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Label(ui.seekText, color = Ui.Amber, size = 17, bold = true, maxLines = 2)
+                } else if (ui.whereText.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Label(ui.whereText, color = Ui.Muted, size = 14, maxLines = 1)
                 }
             }
         }

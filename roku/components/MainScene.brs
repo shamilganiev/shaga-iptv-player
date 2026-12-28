@@ -856,6 +856,7 @@ end sub
 sub runSearch(query as string)
     qn = normText(query)
     if qn = "" or m.channels = invalid then return
+    histAdd("chan", query, 0)      ' 1.6.0: search history / история поиска
     res = searchIndexes(query)
     dbg("UI", "search '" + qn + "' -> " + res.Count().ToStr())
     if res.Count() = 0 then
@@ -993,20 +994,24 @@ function onKeyEvent(key as string, press as boolean) as boolean
     end if
 
     if m.mode = "full" then
+        isFile = (m.playingIx >= 0 and m.channels[m.playingIx].v = true)
         if key = "back" then
-            exitFull()
-        else if m.arch <> invalid and (key = "left" or key = "right" or key = "rewind" or key = "fastforward" or key = "replay") then
-            ' Archive: seek by restarting the link / Архив: перемотка перезапуском ссылки
-            ' 1.5.1: presses are collected, the stream restarts once after 0.9 s / нажатия копятся, перезапуск через 0,9 с
-            if key = "left" then seekArchiveKey(-60)
-            if key = "right" then seekArchiveKey(60)
-            if key = "rewind" then seekArchiveKey(-300)
-            if key = "fastforward" then seekArchiveKey(300)
-            if key = "replay" then seekArchiveKey(-15)
+            if not seekCancel("Back") then exitFull()
+        else if not isFile and (key = "left" or key = "right" or key = "rewind" or key = "fastforward") then
+            ' 1.6.0: live with an archive and the archive: presses move the target, OK starts it
+            ' 1.6.0: эфир с архивом и архив: нажатия двигают цель, OK запускает
+            if key = "left" then seekKey(-60)
+            if key = "right" then seekKey(60)
+            if key = "rewind" then seekKey(-600)
+            if key = "fastforward" then seekKey(600)
         else if key = "up" or key = "channelUp" then
+            seekCancel("channel switch")
             zap(zapDelta(true))
         else if key = "down" or key = "channelDown" then
+            seekCancel("channel switch")
             zap(zapDelta(false))
+        else if key = "OK" and m.seekBack >= 0 then
+            seekApply()
         else if key = "OK" then
             ' 1.4.1: OK folds the video back to the lists; OK there opens the full screen again
             ' 1.4.1: OK сворачивает видео обратно к спискам; OK там снова открывает полный экран
@@ -1021,7 +1026,8 @@ function onKeyEvent(key as string, press as boolean) as boolean
         else if key = "fastforward" then
             seekBy(30)
         else if key = "replay" then
-            restartStream()      ' 1.5.0: live — restart of the stream / эфир — перезапуск потока
+            seekCancel("replay")
+            restartStream()      ' 1.5.0: live/archive — restart of the stream; files — 15 s back / перезапуск потока; файлы — 15 с назад
         else if key = "play" then
             togglePause()
         else if key = "options" then

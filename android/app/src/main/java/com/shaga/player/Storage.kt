@@ -2,7 +2,7 @@
 // Saved settings: one JSON file, the same scheme as the Roku registry and LG storage:
 //   { v, lang, lastOkId, nextId, playlists[{id, name, url, arch{t, d}}], zapInvert, favorites[],
 //     groupModes{"g:<group>": s|p|h}, adult{"g:<group>": true|false}, seenGroups[], pin,
-//     last{name, group, cat} }
+//     last{name, group, cat}, shifts{name: hours} (1.6.0), findHist{chan|title|desc: [{q, d}]} (1.6.0) }
 // Copies of playlists (the text of the M3U file) lie next to it: pl_<id>.m3u.
 // Сохранённые настройки: один JSON-файл, схема та же, что в реестре Roku и хранилище LG.
 // Копии плейлистов (текст M3U-файла) лежат рядом: pl_<id>.m3u.
@@ -45,8 +45,18 @@ object Storage {
     var lastGroup = ""
     var lastCat = ""
 
+    // 1.6.0: own guide shift of channels by name, hours (above tvg-shift of the playlist).
+    // 1.6.0: свой сдвиг программы каналов по названию, часы (важнее tvg-shift плейлиста).
+    val shifts = HashMap<String, Double>()
+
+    // 1.6.0: search history, up to 10 queries of each kind: "chan", "title", "desc".
+    // 1.6.0: история поиска, до 10 запросов каждого вида.
+    class Hist(val q: String, val d: Int)
+    val findHist = linkedMapOf("chan" to ArrayList<Hist>(), "title" to ArrayList<Hist>(), "desc" to ArrayList<Hist>())
+
     fun load(ctx: Context) {
         playlists.clear(); lastOkId = 0; nextId = 1; zapInvert = true; lang = ""; favorites.clear()
+        shifts.clear(); for (l in findHist.values) l.clear()
         lastName = ""; lastGroup = ""; lastCat = ""
         Protection.clear()
         try {
@@ -95,6 +105,19 @@ object Storage {
                 lastGroup = last.optString("group", "")
                 lastCat = last.optString("cat", "")
             }
+            val sh = o.optJSONObject("shifts")
+            if (sh != null) for (k in sh.keys()) shifts[k] = sh.optDouble(k, 0.0)
+            val fh = o.optJSONObject("findHist")
+            if (fh != null) {
+                for ((kind, l) in findHist) {
+                    val a = fh.optJSONArray(kind) ?: continue
+                    for (i in 0 until minOf(10, a.length())) {
+                        val h = a.optJSONObject(i) ?: continue
+                        val q = h.optString("q", "")
+                        if (q.isNotEmpty()) l.add(Hist(q, h.optInt("d", 0)))
+                    }
+                }
+            }
         } catch (e: Exception) {
             AppLog.e("ERR", "storage: cannot read settings: " + e.javaClass.simpleName)
         }
@@ -128,6 +151,10 @@ object Storage {
                 .put("seenGroups", seen)
                 .put("pin", Protection.pinHash)
                 .put("last", JSONObject().put("name", lastName).put("group", lastGroup).put("cat", lastCat))
+                .put("shifts", JSONObject().also { j -> for ((k, v) in shifts) j.put(k, v) })
+                .put("findHist", JSONObject().also { j ->
+                    for ((kind, l) in findHist) j.put(kind, JSONArray().also { a -> for (h in l) a.put(JSONObject().put("q", h.q).put("d", h.d)) })
+                })
             writeSafely(File(ctx.filesDir, FILE), o.toString())
         } catch (e: Exception) {
             AppLog.e("ERR", "storage: cannot save settings: " + e.javaClass.simpleName)

@@ -34,12 +34,18 @@ var M3U = (function () {
     return { t: t, d: d > 0 ? d : 3, src: src };
   }
 
+  // «+3», «-2.5», «4» -> часы (от −12 до +12); прочее — 0
+  function shiftOf(v) {
+    var h = parseFloat(String(v == null ? '' : v).replace(',', '.'));
+    return isFinite(h) && Math.abs(h) <= 12 ? h : 0;
+  }
+
   function parse(text) {
     text = String(text || '').replace(/^\uFEFF/, '');
     var lines = text.split(/\r?\n/);
     var meta = { epg: '' };
     var channels = [];
-    var cur = null, extgrp = '', hdrCatch = null;
+    var cur = null, extgrp = '', hdrCatch = null, hdrShift = 0;
 
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
@@ -49,6 +55,7 @@ var M3U = (function () {
         var h = parseAttrs(line);
         meta.epg = h['url-tvg'] || h['x-tvg-url'] || '';
         hdrCatch = catchupOf(h);
+        hdrShift = shiftOf(h['tvg-shift']);
         continue;
       }
       if (/^#EXTINF:/i.test(line)) {
@@ -63,6 +70,9 @@ var M3U = (function () {
         };
         // 1.5.0: tvg-name — имя для поиска канала в программе (храним, только если отличается)
         if (a['tvg-name'] && a['tvg-name'] !== cur.name) cur.tvgName = a['tvg-name'];
+        // 1.6.0: tvg-shift — сдвиг программы канала в часах (у канала или в #EXTM3U)
+        var sh = a['tvg-shift'] != null ? shiftOf(a['tvg-shift']) : hdrShift;
+        if (sh) cur.tvgShift = sh;
         var cu = catchupOf(a) || hdrCatch;
         if (cu) { cur.catchup = cu.t; cur.catchupDays = cu.d; cur.catchupSource = cu.src; }
         extgrp = '';

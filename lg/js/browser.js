@@ -158,7 +158,7 @@ var Browser = {
     row.classList.toggle('head', !!p.head);
     if (p.more || p.head) {
       row._p.time.textContent = '';
-      marquee(row._p.title, p.t, false);
+      marquee(row._p.title, p.t, row.classList.contains('focus'));
       row.classList.remove('past', 'cur', 'playing');
       return;
     }
@@ -316,7 +316,11 @@ var Browser = {
     else if (list.length) {
       // 1.5.1: старых дней нет — первая строка говорит, где начинается архив канала
       var pl = Playlists.byId(App.plId), info = Catchup.info(ch, pl && pl.arch);
-      if (info) list = [{ head: true, t: t('archStart', { n: info.d }) }].concat(list);
+      // 1.5.2: программа кончается раньше глубины архива (провайдер не прислал) — так и пишем
+      if (info) {
+        var gap = list[0].s > Date.now() - info.d * EPG.DAY + 12 * 3600000;
+        list = [{ head: true, gap: gap, t: t(gap ? 'archGap' : 'archStart', { n: info.d }) }].concat(list);
+      }
     }
     if (!list.length) list = EPG.all(ch);
     return list;
@@ -350,7 +354,7 @@ var Browser = {
 
   drawProgDesc: function () {
     var p = this.progs.current();
-    if (p && (p.more || p.head)) { $('progDesc').textContent = t(p.more ? 'loadMoreHint' : 'archStartHint'); return; }
+    if (p && (p.more || p.head)) { $('progDesc').textContent = t(p.more ? 'loadMoreHint' : p.gap ? 'archGapHint' : 'archStartHint'); return; }
     $('progDesc').textContent = p ? (EPG.hm(p.s) + ' – ' + EPG.hm(p.e) + (p.d ? '   ' + p.d : '')) : '';
   },
 
@@ -473,23 +477,37 @@ var Browser = {
         Menu.open(fp.t, '', items);
         return;
       }
-      // 1.5.0: каналы групп 18+ в Избранное не попадают
-      if (!App.isAdultGroup(ch.group)) items.push({ label: t(App.isFav(ch) ? 'ctxFavRemove' : 'ctxFavAdd'),
-                   action: function () { App.toggleFav(ch); self.refreshCounts(); } });
+      // 1.6.0: «Описание» — первым, «В избранное» — вторым
       items.push({ label: t('ctxDesc'), action: function () {
         if (cur) self.showDescription(cur);
         else Confirm.open(ch.name, [{ label: t('ok') }], null, t('noDesc'));
       } });
+      // 1.5.0: каналы групп 18+ в Избранное не попадают
+      if (!App.isAdultGroup(ch.group)) items.push({ label: t(App.isFav(ch) ? 'ctxFavRemove' : 'ctxFavAdd'),
+                   action: function () { App.toggleFav(ch); self.refreshCounts(); } });
       items.push({ label: t('ctxGuide'), action: function () { self.openGuide(ch); } });
       var pl = Playlists.byId(App.plId);
       if (cur && Catchup.covers(Catchup.info(ch, pl && pl.arch), Math.floor(cur.s / 1000), Math.floor(now / 1000))) {
         items.push({ label: t('ctxFromStart'), action: function () { self.playFromArchive(ch, cur); } });
       }
+      var sh = EPG.shiftOf(ch);
+      items.push({ label: t('ctxShift') + (sh ? ': ' + this.fmtShift(sh) : ''), action: function () { self.openShiftMenu(ch, 0); } });
       if (!App.groupMap[this.gid]) {
         items.push({ label: t('ctxGoGroup'), action: function () { self.goToChannelGroup(ch); } });
       }
       items.push({ label: t('cancel') });
       Menu.open(ch.name, '', items);
+      return;
+    }
+    // 1.6.0: строка истории поиска — удалить её / очистить историю
+    if (this.subMenu) {
+      var hi = this.subMenu[this.groups.index];
+      if (!hi || !hi.hist) return;
+      Menu.open(hi.name, '', [
+        { label: t('histDel'), action: function () { App.histDel(hi.hist.k, hi.hist.q); self.openSearchMenu(self.groups.index); } },
+        { label: t('histClear'), action: function () { App.histClear(); self.openSearchMenu(0); } },
+        { label: t('cancel') }
+      ]);
       return;
     }
     // Группа: «Закрыть PIN-кодом» (если показана) и «Скрыть» — усиление защиты, PIN не нужен
@@ -501,6 +519,37 @@ var Browser = {
     items.push({ label: t('ctxHide'), action: function () { Settings.setGroupState(g.id, 'hidden'); } });
     items.push({ label: t('cancel') });
     Menu.open(g.name, '', items);
+  },
+
+  // ---------- 1.6.0: сдвиг программы канала ----------
+  fmtShift: function (h) { return (h > 0 ? '+' : '') + h + ' ' + t('hourShort'); },
+
+  // Своё окно: +1 / −1 час / без сдвига / как в плейлисте. Каждый шаг применяется сразу,
+  // окно открывается снова (курсор на той же строке) — видно, какая передача теперь «сейчас».
+  openShiftMenu: function (ch, focus) {
+    var self = this, h = EPG.shiftOf(ch), own = Config.d.shifts[ch.name] != null, p = EPG.now(ch);
+    var msg = t('shiftMsg') + '\n\n' + (p ? t('shiftNow', { p: EPG.hm(p.s) + ' – ' + EPG.hm(p.e) + '  ' + p.t }) : t('shiftNoProg'));
+    var set = function (v, f) { return function () { self.setShift(ch, v); self.openShiftMenu(ch, f); }; };
+    var items = [
+      { label: t('shiftPlus'), action: set(Math.min(12, h + 1), 0) },
+      { label: t('shiftMinus'), action: set(Math.max(-12, h - 1), 1) },
+      { label: t('shiftZero'), action: set(0, 2) }
+    ];
+    if (ch.tvgShift && own) items.push({ label: t('shiftPl', { v: this.fmtShift(ch.tvgShift) }), action: set(null, 3) });
+    items.push({ label: t('shiftDone') });
+    Menu.open(ch.name + ' · ' + t('ctxShift') + ': ' + this.fmtShift(h), msg, items, { focus: focus || 0 });
+  },
+
+  // v — часы; null — как в плейлисте. Равный tvg-shift (или 0 без него) — свой сдвиг не хранится.
+  setShift: function (ch, v) {
+    if (v == null || v === (ch.tvgShift || 0)) delete Config.d.shifts[ch.name];
+    else Config.d.shifts[ch.name] = v;
+    Config.save();
+    Log.info('Сдвиг программы «' + ch.name + '»: ' + this.fmtShift(EPG.shiftOf(ch)));
+    this.chans.render();
+    if (this.progCh === ch && this.panel === 'prog') this.openGuide(ch);
+    this.drawInfo();
+    App.refreshFind(true);
   },
 
   goToChannelGroup: function (ch) {
@@ -730,15 +779,28 @@ var Browser = {
   subMenu: null,
   peek: false,       // программа канала показана под результатами поиска, фокус не в ней
 
-  openSearchMenu: function () {
+  // 1.6.0: под тремя видами — история (до 10 запросов каждого вида): OK повторяет поиск
+  // того же вида и глубины; красная кнопка — удалить строку / очистить историю
+  openSearchMenu: function (at) {
     var self = this;
     this.subMenu = [
       { svc: true, name: t('findChan'), action: function () { App.openSearch('chan'); } },
       { svc: true, name: t('findTitle'), action: function () { App.openSearch('title'); } },
-      { svc: true, name: t('findDesc'), action: function () { App.openSearch('desc'); } },
-      { svc: true, name: t('findBack'), action: function () { self.closeSearchMenu(); } }
+      { svc: true, name: t('findDesc'), action: function () { App.openSearch('desc'); } }
     ];
-    this.groups.setItems(this.subMenu, 0);
+    var hist = Config.d.findHist || {}, dl = { 1: t('depth1'), 3: t('depth3'), 0: t('depthMax') };
+    [['chan', 'histChan'], ['title', 'histTitle'], ['desc', 'histDesc']].forEach(function (kk) {
+      (hist[kk[0]] || []).forEach(function (h) {
+        self.subMenu.push({ hist: { k: kk[0], q: h.q, d: h.d || 0 }, count: '',
+          name: t(kk[1]) + ': ' + h.q + (kk[0] === 'chan' ? '' : ' · ' + dl[h.d || 0]),
+          action: function () {
+            Log.info('UI история поиска: ' + kk[0]);
+            if (kk[0] === 'chan') App.runSearch(h.q); else App.runFind(kk[0], h.q, h.d || 0);
+          } });
+      });
+    });
+    this.subMenu.push({ svc: true, name: t('findBack'), action: function () { self.closeSearchMenu(); } });
+    this.groups.setItems(this.subMenu, Math.max(0, Math.min(at || 0, this.subMenu.length - 1)));
     this.focusPanel('groups');
     this.drawHeads();
     Log.info('UI меню поиска');
@@ -782,7 +844,27 @@ var Browser = {
     this.showGuideNodes(true);
     this.progs.setItems(list, Math.max(0, at));
     this.drawProgDesc();
+    if (p.gone) $('progDesc').textContent = t('findGone');           // 1.6.0
+    else if (App.find.old) $('progDesc').textContent = t('findOld') + '   ' + $('progDesc').textContent;
     this.drawHeads();
+  },
+
+  // 1.6.0: результаты поиска пересчитаны (новая программа, сдвиг) — курсор на ту же передачу
+  findChanged: function (keep) {
+    var gi = this.indexOfGroup('__find');
+    if (App.screen !== this || gi < 0) return;
+    this.buildGroups();
+    var at = 0, f = App.find;
+    if (keep) for (var i = 0; i < f.progs.length; i++) {
+      if (f.chans[i].name === keep.n && (f.progs[i].raw || f.progs[i]).s === keep.s) { at = i; break; }
+    }
+    if (this.subMenu) return;
+    this.groups.setItems(this.groupItems, this.groups.index);
+    if (this.gid !== '__find') return;
+    this.memory.__find = at;
+    this.chans.setItems(f.chans, at);
+    if (this.panel === 'prog') this.focusPanel('channels');
+    this.peekGuide(at);
   },
 
   // 1.5.1: вверх/вниз на полном экране после запуска из результатов поиска — соседний результат,

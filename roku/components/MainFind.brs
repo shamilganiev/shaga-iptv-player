@@ -28,6 +28,12 @@ sub findInit()
     m.findPeek = false       ' guide is shown without taking the focus / программа показана без фокуса
     m.centerTo = -1
     m.findBusy = false
+    m.findDays = 1           ' 1.6.0: depth of the shown results (for the recount) / глубина показанных результатов
+    m.findSilent = false     ' 1.6.0: the answer is a recount, no windows / ответ — пересчёт, без окон
+    m.findLoadedAt = 0       ' 1.6.0: the guide the results come from / программа, по которой найдено
+    m.findOld = false        ' 1.6.0: results from the previous guide / результаты от прежней программы
+    m.findChanged = false
+    m.findNote = ""
     m.epgSvc.observeField("findAns", "onFindAns")
     m.epgSvc.observeField("findProg", "onFindProg")
     m.centerTimer = m.top.findNode("centerTimer")
@@ -36,18 +42,77 @@ end sub
 
 ' ---------- search menu in the left column / меню поиска в левой колонке ----------
 
-sub openSearchMenu()
+' 1.6.0: under the three kinds — the history (up to 10 queries of each kind): OK repeats
+' the search of the same kind and depth; * — remove the row / clear the history
+' 1.6.0: под тремя видами — история (до 10 запросов каждого вида): OK повторяет поиск
+' того же вида и глубины; * — удалить строку / очистить историю
+sub openSearchMenu(at = 0 as integer)
     if m.channels = invalid then return
     m.catSub = "search"
     m.subCats = [
         { action: "findChan", label: m.S.findChan }
         { action: "findTitle", label: m.S.findTitle }
         { action: "findDesc", label: m.S.findDesc }
-        { action: "back", label: m.S.findBack }
     ]
+    dl = [m.S.depthMax, m.S.depth1, "", m.S.depth3]
+    kinds = [["chan", m.S.histChan], ["title", m.S.histTitle], ["desc", m.S.histDesc]]
+    for each kk in kinds
+        l = m.data.findHist[kk[0]]
+        if l <> invalid then
+            for each h in l
+                d = 0
+                if h.d <> invalid then d = h.d
+                lb = kk[1] + ": " + h.q
+                if kk[0] <> "chan" and d >= 0 and d <= 3 then lb = lb + " · " + dl[d]
+                m.subCats.push({ action: "hist", k: kk[0], q: h.q, d: d, label: lb })
+            end for
+        end if
+    end for
+    m.subCats.push({ action: "back", label: m.S.findBack })
     renderSearchMenu()
-    m.catList.jumpToItem = 0
+    if at > m.subCats.Count() - 1 then at = m.subCats.Count() - 1
+    if at < 0 then at = 0
+    m.catList.jumpToItem = at
     dbg("UI", "search menu opened")
+end sub
+
+' 1.6.0: search history / история поиска
+sub histAdd(kind as string, q as string, days as integer)
+    l = m.data.findHist[kind]
+    if l = invalid then l = []
+    n = normText(q)
+    out = [{ q: q, d: days }]
+    for each h in l
+        if normText(h.q) <> n and out.Count() < 10 then out.push(h)
+    end for
+    m.data.findHist[kind] = out
+    storageSave(m.data)
+end sub
+
+sub histDel(kind as string, q as string)
+    l = m.data.findHist[kind]
+    if l = invalid then return
+    out = []
+    for each h in l
+        if h.q <> q then out.push(h)
+    end for
+    m.data.findHist[kind] = out
+    storageSave(m.data)
+end sub
+
+sub histClear()
+    m.data.findHist = { chan: [], title: [], desc: [] }
+    storageSave(m.data)
+    dbg("UI", "search history cleared")
+end sub
+
+' * on a history row / * на строке истории
+sub openHistMenu()
+    i = m.catList.itemFocused
+    if i < 0 or i >= m.subCats.Count() then return
+    c = m.subCats[i]
+    if c.action <> "hist" then return
+    showContext(c.label, [{ a: "histDel", t: m.S.histDel }, { a: "histClear", t: m.S.histClear }], { hist: c, row: i })
 end sub
 
 sub renderSearchMenu()
@@ -80,6 +145,10 @@ sub onSearchMenuSelected(i as integer)
     dbg("KEY", "search menu " + a)
     if a = "back" then
         closeSearchMenu("")
+    else if a = "hist" then
+        c = m.subCats[i]
+        dbg("UI", "search history: " + c.k)
+        if c.k = "chan" then runSearch(c.q) else runFind(c.k, c.q, c.d)
     else if a = "findChan" then
         openFindKeyboard("chan")
     else if a = "findTitle" then
@@ -160,11 +229,14 @@ end function
 
 ' days: 1, 3 or 0 = the archive depth of every channel (1 day for channels without an archive)
 ' days: 1, 3 или 0 — глубина архива каждого канала (сутки у каналов без архива)
-sub runFind(kind as string, query as string, days as integer)
+' silent (1.6.0): recount after the guide was refreshed — no windows, the cursor stays
+' silent (1.6.0): пересчёт после обновления программы — без окон, курсор остаётся
+sub runFind(kind as string, query as string, days as integer, silent = false as boolean)
     if buildFindRegex(query) = invalid or m.channels = invalid then return
+    if not silent then histAdd(kind, query, days)
     st = m.epgStatus.state
     if st <> "ready" and st <> "loading" then
-        showInfoDialog(m.S.findTitle, [epgStatusText()])
+        if not silent then showInfoDialog(m.S.findTitle, [epgStatusText()])
         return
     end if
     ' Allowed channels: shown groups without the 18+ mark / Разрешённые каналы: показанные группы без отметки 18+
@@ -196,10 +268,12 @@ sub runFind(kind as string, query as string, days as integer)
         end if
     end for
     m.findBusy = true
-    m.chanHeader.text = m.S.searching     ' 1.4.1: the search takes a few seconds / поиск идёт несколько секунд
+    m.findSilent = silent
+    m.findDays = days
+    if not silent then m.chanHeader.text = m.S.searching     ' 1.4.1: the search takes a few seconds / поиск идёт несколько секунд
     dbg("UI", "search " + kind + " '" + normText(query) + "' in " + keys.Count().ToStr() + " channels, days " + days.ToStr())
     m.epgSvc.findReq = { kind: kind, q: query, keys: keys }
-    if kind = "desc" then
+    if kind = "desc" and not silent then
         dlg = newMessageDialog(m.S.findDesc + ": " + query, [m.S.findScanMsg.Replace("{a}", "0").Replace("{b}", "…")], [m.S.stopWord])
         showDialog(dlg, "findScan", invalid)
     end if
@@ -209,6 +283,10 @@ sub onFindAns()
     a = m.epgSvc.findAns
     if a = invalid or not m.findBusy then return
     m.findBusy = false
+    if m.findSilent then
+        findRecounted(a)
+        return
+    end if
     updateChanHeader()
     if m.dlgKind = "findScan" then closeDialog()
     ' 1.5.0: description search could not read the file / поиск в описаниях не смог прочитать файл
@@ -245,6 +323,8 @@ sub onFindAns()
     m.findQuery = a.q
     m.findResKind = a.kind
     m.findTotal = a.total
+    m.findLoadedAt = m.epgStatus.loadedAt
+    m.findOld = false
     m.catSub = ""
     buildCategories(-1)
     i = catIndexByKind("find")
@@ -253,6 +333,99 @@ sub onFindAns()
     ' Fresh results: the cursor on the first one / Свежие результаты: курсор на первом
     if m.chanList.itemFocused <> 0 then m.chanList.jumpToItem = 0
     focusArea("chan")
+end sub
+
+' 1.6.0: results after the guide was refreshed (or a guide shift changed): programme titles are
+' searched again silently; description results (the file is not read again over the network) are
+' linked to the new guide, the vanished ones are marked, above — "Results from the previous guide"
+' 1.6.0: результаты после обновления программы (или смены сдвига): по названиям — молча ищем
+' заново; в описаниях (файл через сеть заново не читаем) — передачи связываются с новой программой,
+' исчезнувшие помечаются, сверху — «Результаты от прежней программы»
+sub refreshFind(force as boolean)
+    if m.findItems = invalid or m.findBusy or m.epgStatus.state <> "ready" then return
+    la = m.epgStatus.loadedAt
+    if la = invalid then la = 0
+    if not force and la = m.findLoadedAt then return
+    m.findChanged = (la <> m.findLoadedAt)
+    m.findLoadedAt = la
+    if m.findResKind = "title" then
+        runFind("title", m.findQuery, m.findDays, true)
+        return
+    end if
+    items = []
+    for each it in m.findItems
+        r = it.s
+        if it.r <> invalid then r = it.r
+        items.push({ key: it.key, r: r, t: it.t })
+    end for
+    m.findBusy = true
+    m.findSilent = true
+    m.epgSvc.findReq = { kind: "relink", q: m.findQuery, items: items }
+end sub
+
+sub findRecounted(a as object)
+    m.findSilent = false
+    ' The focused result (channel + time in the file) keeps the cursor / курсор — на той же передаче
+    keepIx = -1
+    keepR = -1
+    if m.findShown and m.view = "channels" then
+        p = m.chanList.itemFocused
+        if p >= 0 and p < m.findItems.Count() then
+            keepIx = m.findIdx[p]
+            keepR = m.findItems[p].r
+        end if
+    end if
+    if a.kind = "relink" then
+        for i = 0 to m.findItems.Count() - 1
+            if i < a.items.Count() then
+                n = a.items[i]
+                it = m.findItems[i]
+                it.s = n.s
+                it.e = n.e
+                if not n.ok and m.findChanged then it.gone = true
+            end if
+        end for
+        if m.findChanged then m.findOld = true
+        dbg("UI", "search desc: results linked to the new guide / shift")
+    else
+        items = []
+        idx = []
+        for each it in a.items
+            k = m.findKeyIx[it.key]
+            if k <> invalid then
+                items.push(it)
+                idx.push(k)
+            end if
+        end for
+        dbg("UI", "search recount: " + items.Count().ToStr())
+        if items.Count() = 0 then
+            for each it in m.findItems
+                it.gone = true
+            end for
+        else
+            m.findItems = items
+            m.findIdx = idx
+            m.findTotal = a.total
+        end if
+    end if
+    if m.catSub = "" and m.focusArea <> "prog" then
+        i = catIndexByKind("find")
+        if i >= 0 and m.curCat = i then
+            buildCategories(-1)
+            m.catList.jumpToItem = i
+        end if
+    end if
+    if not m.findShown or m.view <> "channels" or m.focusArea = "prog" then return
+    showFindCategory()
+    at = 0
+    for p = 0 to m.findItems.Count() - 1
+        if m.findIdx[p] = keepIx and m.findItems[p].r <> invalid and m.findItems[p].r = keepR then
+            at = p
+            exit for
+        end if
+    end for
+    m.chanList.jumpToItem = at
+    peekFound(at)
 end sub
 
 function findCatLabel() as string
@@ -320,7 +493,9 @@ sub showFindCategory()
         else if it.s <= now then
             cat = 1
         end if
-        items.push({ title: ch.t, HDPosterUrl: ch.l, shortDescriptionLine1: (m.findIdx[p] + 1).ToStr(), shortDescriptionLine2: it.t, epgS: 0, epgE: 0, epgT: 0, findLine: findDateLine(it.s), findCat: cat, playing: false })
+        fl = findDateLine(it.s)
+        if it.DoesExist("gone") then fl = m.S.findGone      ' 1.6.0
+        items.push({ title: ch.t, HDPosterUrl: ch.l, shortDescriptionLine1: (m.findIdx[p] + 1).ToStr(), shortDescriptionLine2: it.t, epgS: 0, epgE: 0, epgT: 0, findLine: fl, findCat: cat, playing: false })
     end for
     root = CreateObject("roSGNode", "ContentNode")
     root.Update({ children: items }, true)
@@ -343,6 +518,13 @@ sub peekFound(p as integer)
     if p < 0 or p >= m.findItems.Count() then return
     m.findWant = m.findItems[p].s
     m.findPeek = true
+    ' 1.6.0: a note under the guide / пометка под программой
+    m.findNote = ""
+    if m.findItems[p].DoesExist("gone") then
+        m.findNote = m.S.findGone
+    else if m.findOld then
+        m.findNote = m.S.findOld
+    end if
     ' 1.5.0: a programme older than a day: the list starts a bit before it
     ' 1.5.0: передача старше суток — список начинается чуть раньше неё
     now = CreateObject("roDateTime").AsSeconds()

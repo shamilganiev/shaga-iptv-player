@@ -22,6 +22,8 @@ sub epgInit()
     m.epgSvc.observeField("status", "onEpgStatus")
     m.epgSvc.observeField("nowMap", "onEpgNow")
     m.epgSvc.observeField("detail", "onEpgDetail")
+    m.epgSvc.observeField("atAns", "onAtAns")      ' 1.6.0
+    m.shiftWant = invalid
     m.epgSvc.control = "RUN"
     m.epgStartTimer = m.top.findNode("epgStartTimer")
     m.epgStartTimer.observeField("fire", "onEpgStartTimer")
@@ -84,7 +86,7 @@ sub epgRequestLoad(force as boolean)
         end if
     end for
     m.epgSentUrl = m.epgUrl
-    m.epgSvc.cmd = { action: "load", url: m.epgUrl, force: force, keys: keys, depth: depth }
+    m.epgSvc.cmd = { action: "load", url: m.epgUrl, force: force, keys: keys, depth: depth, shift: shiftMap() }
     dbg("EPG", "request load force=" + force.ToStr())
 end sub
 
@@ -93,6 +95,7 @@ sub onEpgStatus()
     if m.epgStatus.state = "loading" then m.epgAskedKey = ""   ' new partial data: ask again / новые данные — спросить снова
     if m.view = "settings" then buildSettingsRows(m.chanList.itemFocused)
     refreshInfoPanel()
+    refreshFind(false)      ' 1.6.0: a new guide — recount the programme search results / пересчёт результатов
 end sub
 
 sub onEpgNow()
@@ -172,6 +175,9 @@ end function
 sub refreshInfoPanel()
     if m.view = "settings" then return
     ix = infoTarget()
+    ' 1.5.2: with a channel's TV guide open, the header shows that channel (it showed the playing one)
+    ' 1.5.2: при открытой программе канала шапка — этот канал (раньше показывала играющий)
+    if m.progList.visible and m.progIx >= 0 then ix = m.progIx
     if ix < 0 or m.channels = invalid then
         clearPreview()
         return

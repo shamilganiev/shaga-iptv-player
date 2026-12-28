@@ -179,6 +179,8 @@ var I18N = {
     loadMoreHint: 'OK — add the previous day of the guide',
     archStart: '— start of the channel archive: {n} days —',
     archStartHint: 'The archive of this channel does not go deeper',
+    archGap: '— no earlier programmes · archive {n} days —',
+    archGapHint: 'The provider\'s TV guide has no earlier days for this channel',
     epgAlready: 'The TV guide is already loading',
     wdays: 'Sun,Mon,Tue,Wed,Thu,Fri,Sat',
     archNoStart: 'The archive of this programme is not available',
@@ -192,6 +194,16 @@ var I18N = {
     favNoAdult: 'Channels of 18+ groups are not added to Favorites',
     findTitlePrefix: 'Programmes:',
     findDescPrefix: 'Descriptions:',
+    // 1.6.0
+    seekLive: 'Live', seekArch: 'Archive: -{t}', seekArchDays: 'Archive: -{d} {w} {t}', seekOk: 'OK — watch',
+    dayForms: 'day|days', hourShort: 'h',
+    ctxShift: 'Guide shift',
+    shiftMsg: 'If the guide runs late or early compared with what is really on, move it by whole hours. Saved for this channel; the archive is requested by the shifted times too.',
+    shiftNow: 'Now by the guide: {p}', shiftNoProg: 'There is no guide for this channel now.',
+    shiftPlus: '+1 hour', shiftMinus: '-1 hour', shiftZero: 'No shift', shiftPl: 'As in the playlist (tvg-shift {v})', shiftDone: 'Done',
+    histChan: 'Channels', histTitle: 'Programmes', histDesc: 'Descriptions',
+    histDel: 'Remove from history', histClear: 'Clear search history',
+    findOld: 'Results from the previous guide', findGone: 'This programme is no longer in the provider\'s guide',
     findFirst: 'first {n}',
     dayToday: 'Today',
     dayYesterday: 'Yesterday',
@@ -370,6 +382,8 @@ var I18N = {
     loadMoreHint: 'OK — añadir el día anterior de la guía',
     archStart: '— inicio del archivo del canal: {n} días —',
     archStartHint: 'El archivo de este canal no llega más atrás',
+    archGap: '— no hay más programas · archivo {n} días —',
+    archGapHint: 'La guía del proveedor no tiene días anteriores para este canal',
     epgAlready: 'La guía ya se está cargando',
     wdays: 'dom,lun,mar,mié,jue,vie,sáb',
     archNoStart: 'El archivo de este programa no está disponible',
@@ -383,6 +397,16 @@ var I18N = {
     favNoAdult: 'Los canales de grupos 18+ no se añaden a Favoritos',
     findTitlePrefix: 'Programas:',
     findDescPrefix: 'Descripciones:',
+    // 1.6.0
+    seekLive: 'En directo', seekArch: 'Archivo: -{t}', seekArchDays: 'Archivo: -{d} {w} y {t}', seekOk: 'OK — ver',
+    dayForms: 'día|días', hourShort: 'h',
+    ctxShift: 'Desfase de la guía',
+    shiftMsg: 'Si la guía va retrasada o adelantada respecto a lo que realmente se emite, muévala por horas enteras. Se guarda para este canal; el archivo también se pide con la hora corregida.',
+    shiftNow: 'Ahora según la guía: {p}', shiftNoProg: 'Ahora no hay guía para este canal.',
+    shiftPlus: '+1 hora', shiftMinus: '-1 hora', shiftZero: 'Sin desfase', shiftPl: 'Como en la lista (tvg-shift {v})', shiftDone: 'Listo',
+    histChan: 'Canales', histTitle: 'Programas', histDesc: 'Descripciones',
+    histDel: 'Quitar del historial', histClear: 'Borrar el historial de búsqueda',
+    findOld: 'Resultados de la guía anterior', findGone: 'Este programa ya no está en la guía del proveedor',
     findFirst: 'primeros {n}',
     dayToday: 'Hoy',
     dayYesterday: 'Ayer',
@@ -560,6 +584,8 @@ var I18N = {
     loadMoreHint: 'OK — добавить предыдущие сутки программы',
     archStart: '— начало архива канала: {n} дн. —',
     archStartHint: 'Глубже архив этого канала не хранится',
+    archGap: '— раньше программы нет · архив {n} дн. —',
+    archGapHint: 'В программе провайдера более ранних дней для этого канала нет',
     epgAlready: 'Программа передач уже загружается',
     wdays: 'вс,пн,вт,ср,чт,пт,сб',
     archNoStart: 'Архив этой передачи недоступен',
@@ -573,6 +599,16 @@ var I18N = {
     favNoAdult: 'Каналы групп 18+ не добавляются в Избранное',
     findTitlePrefix: 'Передачи:',
     findDescPrefix: 'Описания:',
+    // 1.6.0
+    seekLive: 'Эфир', seekArch: 'Архив: -{t}', seekArchDays: 'Архив: -{d} {w} и {t}', seekOk: 'OK — смотреть',
+    dayForms: 'день|дня|дней', hourShort: 'ч',
+    ctxShift: 'Сдвиг программы',
+    shiftMsg: 'Если программа отстаёт от того, что идёт на самом деле, или спешит — сдвиньте её на целые часы. Сохраняется для этого канала; архив тоже просится по сдвинутому времени.',
+    shiftNow: 'Сейчас по программе: {p}', shiftNoProg: 'Сейчас программы для этого канала нет.',
+    shiftPlus: '+1 час', shiftMinus: '-1 час', shiftZero: 'Без сдвига', shiftPl: 'Как в плейлисте (tvg-shift {v})', shiftDone: 'Готово',
+    histChan: 'Каналы', histTitle: 'Передачи', histDesc: 'Описания',
+    histDel: 'Удалить из истории', histClear: 'Очистить историю поиска',
+    findOld: 'Результаты от прежней программы', findGone: 'Этой передачи больше нет в программе провайдера',
     findFirst: 'первые {n}',
     dayToday: 'Сегодня',
     dayYesterday: 'Вчера',
@@ -608,6 +644,14 @@ var Lang = {
     return n + (n === 1 ? ' channel' : ' channels');
   }
 };
+
+// 1.6.0: «1 день / 2 дня / 5 дней»: forms — «день|дня|дней» (ru) или «day|days»
+function plural(n, forms) {
+  var f = String(forms).split('|');
+  if (f.length < 3) return f[n === 1 ? 0 : f.length - 1];
+  var m10 = n % 10, m100 = n % 100;
+  return (m10 === 1 && m100 !== 11) ? f[0] : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? f[1] : f[2];
+}
 
 function t(key, vars) {
   var s = (I18N[Lang.cur] && I18N[Lang.cur][key]) || I18N.en[key] || key;

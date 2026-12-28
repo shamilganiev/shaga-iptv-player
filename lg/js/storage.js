@@ -29,7 +29,9 @@ var Config = {
     pin: null,        // хеш PIN-кода
     last: null,       // { name, gid } — последний канал
     engine: 'native', // 'native' — встроенный плеер webOS, 'hlsjs' — hls.js
-    zapInvert: true   // вверх/CH+ на весь экран — к меньшему номеру, как по списку
+    zapInvert: true,  // вверх/CH+ на весь экран — к меньшему номеру, как по списку
+    shifts: {},       // 1.6.0: свой сдвиг программы канала, часы: { название: ч }
+    findHist: { chan: [], title: [], desc: [] }   // 1.6.0: история поиска, до 10 на вид: [{ q, d }]
   },
   load: function () {
     var s = Store.get('config', {}) || {};

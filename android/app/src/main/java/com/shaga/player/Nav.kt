@@ -146,6 +146,10 @@ interface NavHost {
     fun programmeOk(ch: Channel, p: Prog)
     fun openProgrammeMenu(ch: Channel, p: Prog, inResults: Boolean)
     fun seek(d: Int)                                 // Left/Right in full screen / влево/вправо на полном экране
+    // 1.6.0: a seek target waits for OK / цель перемотки ждёт OK
+    fun seekPending(): Boolean
+    fun seekApply()
+    fun seekCancel(why: String): Boolean             // true = there was a target / цель была
 }
 
 class Nav(private val host: NavHost, startInKeyMode: Boolean) {
@@ -184,6 +188,7 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     companion object {
         const val MORE = -1L
         const val HEAD = -2L
+        const val GAP = -3L              // 1.5.2: the guide ends before the archive depth / программа кончается раньше глубины архива
     }
 
     // true = the remote is used (the cursor is drawn); false = touch.
@@ -276,6 +281,12 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     // a group after its PIN).
     // Открывает категорию с курсором в её каналах (результаты поиска, группа канала, группа
     // после PIN-кода).
+    // 1.6.0: the cursor in the shown category (results recounted) / курсор в показанной категории
+    fun setChanSel(i: Int) {
+        val n = shown?.channels?.size ?: 0
+        if (n > 0) chanSel = i.coerceIn(0, n - 1)
+    }
+
     fun openCategory(id: String, onChannel: Channel?) {
         val cat = categoryById(id) ?: return
         shown = cat
@@ -412,7 +423,7 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
         val p = guide.getOrNull(guideSel) ?: return
         when (p.s) {
             MORE -> loadMore()
-            HEAD -> {}
+            HEAD, GAP -> {}
             else -> host.programmeOk(ch, p)
         }
     }
@@ -462,9 +473,10 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     private fun fullKey(k: NavKey, repeat: Boolean) {
         if (repeat) return
         when (k) {
-            NavKey.UP, NavKey.CH_UP -> step(if (zapInvert) -1 else 1)
-            NavKey.DOWN, NavKey.CH_DOWN -> step(if (zapInvert) 1 else -1)
-            NavKey.OK -> if (playFailed) restart() else fold()
+            NavKey.UP, NavKey.CH_UP -> { host.seekCancel("channel switch"); step(if (zapInvert) -1 else 1) }
+            NavKey.DOWN, NavKey.CH_DOWN -> { host.seekCancel("channel switch"); step(if (zapInvert) 1 else -1) }
+            // 1.6.0: OK starts the seek target / OK запускает цель перемотки
+            NavKey.OK -> if (host.seekPending()) host.seekApply() else if (playFailed) restart() else fold()
             NavKey.LEFT -> host.seek(-1)
             NavKey.RIGHT -> host.seek(1)
             else -> {}
@@ -666,7 +678,7 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
     // полный экран -> каналы -> группы -> остановить видео -> окно выхода
     fun back() {
         when {
-            fullscreen -> fold()
+            fullscreen -> if (!host.seekCancel("Back")) fold()
             column == Pane.GUIDE -> column = Pane.CHANNELS
             column == Pane.CHANNELS -> toGroups()
             playing != null -> clearPlayback()

@@ -24,8 +24,11 @@ sub playbackInit()
     m.liveRetry = 0          ' 1.5.1: live restarts in a row / перезапусков эфира подряд
     m.liveEver = false       ' the live channel has played / эфир хоть раз пошёл
     m.playAuto = false       ' the next playChannel is a restart / следующий playChannel — перезапуск
-    m.seekTarget = -1        ' 1.5.1: collected archive seek, seconds from the start / накопленная перемотка
-    m.seekTimer = m.top.findNode("seekTimer")
+    m.seekBack = -1          ' 1.6.0: seek target, seconds back from now (0 = live); -1 = none / цель перемотки
+    m.seekReqT = -1          ' asked "programme at" for the label / запрос передачи для подписи
+    m.seekApplyT = -1        ' asked "programme at" for OK / запрос передачи для OK
+    m.seekProg = invalid
+    m.seekTimer = m.top.findNode("seekTimer")     ' 15 s without presses cancel the target / отмена цели
     m.seekTimer.observeField("fire", "onSeekTimer")
     m.bufTimer = m.top.findNode("bufTimer")
     m.bufTimer.observeField("fire", "onBufTimer")
@@ -124,31 +127,123 @@ function archClamp(p as integer) as integer
     return p
 end function
 
-' 1.5.1: seek keys: the target is collected and shown, the stream restarts once 0.9 s after the last press
-' (in 1.5.0 every press restarted the stream: dozens of restarts for a long seek)
-' 1.5.1: кнопки перемотки: цель копится и показывается, поток перезапускается один раз через 0,9 с
-' после последнего нажатия (в 1.5.0 каждое нажатие перезапускало поток — десятки перезапусков)
-sub seekArchiveKey(delta as integer)
-    a = m.arch
-    if a = invalid or m.playingIx < 0 then return
-    if m.seekTarget < 0 then m.seekTarget = archPos()
-    m.seekTarget = archClamp(m.seekTarget + delta)
-    m.osdSub.text = m.S.archLabel + "      " + a.t + "      → " + mmss(m.seekTarget) + " / " + mmss(a.e - a.s)
-    m.osd.visible = true
-    m.osdTimer.control = "stop"
-    m.osdTimer.control = "start"
+' ---------- 1.6.0: seek on the full screen / перемотка на полном экране ----------
+' Presses only move the target (Left/Right ±1 min, Rewind/Fast forward ±10 min) and show it:
+' "Live" or "Archive: -0:45:34" (over a day: "-1 day 0:45:34"). Only OK starts the stream from
+' there: target "now" — live, else the archive from that time. Back or 15 s without presses
+' cancel the target. Works on live channels with an archive and in the archive.
+' Нажатия только двигают цель (влево/вправо ±1 мин, перемотка ±10 мин) и показывают её:
+' «Эфир» или «Архив: -0:45:34» (больше суток — «-1 день и 0:45:34»). Поток с выбранного места
+' запускает только OK: цель «сейчас» — эфир, иначе — архив с этого времени. Назад или 15 с без
+' нажатий — цель отменяется. Работает в эфире канала с архивом и в архиве.
+function archInfoPlaying() as dynamic
+    if m.playingIx < 0 or m.channels = invalid then return invalid
+    return archiveInfo(m.channels[m.playingIx], currentArchive())
+end function
+
+' Where the show is now: seconds back from now (live = 0) / Где показ сейчас: секунд назад
+function curBack() as integer
+    if m.arch = invalid then return 0
+    b = CreateObject("roDateTime").AsSeconds() - (m.arch.s + archPos())
+    if b < 0 then b = 0
+    return b
+end function
+
+sub seekKey(delta as integer)
+    info = archInfoPlaying()
+    if info = invalid then
+        showOsd()
+        return
+    end if
+    base = m.seekBack
+    if base < 0 then base = curBack()
+    b = base - delta
+    mx = info.d * 86400
+    if b > mx then b = mx
+    if b < 0 then b = 0
+    m.seekBack = b
+    m.seekProg = invalid
+    showSeekOsd()
     m.seekTimer.control = "stop"
     m.seekTimer.control = "start"
+    if b >= 30 then
+        m.seekReqT = CreateObject("roDateTime").AsSeconds() - b
+        m.epgSvc.atReq = { key: epgKeyOf(m.channels[m.playingIx]), t: m.seekReqT, id: "label" }
+    end if
 end sub
 
-sub onSeekTimer()
-    a = m.arch
-    p = m.seekTarget
-    m.seekTarget = -1
-    if a = invalid or p < 0 or m.playingIx < 0 then return
-    m.archAuto = true
-    playArchiveAt(m.playingIx, a.s, a.e, a.t, p)
+sub showSeekOsd()
+    t = "→ " + seekLabel(m.seekBack)
+    if m.seekProg <> invalid then t = t + "      " + hhmm(m.seekProg.s) + "   " + m.seekProg.t
+    m.osdSub.text = t
+    m.osdHint.text = m.S.seekOk
+    m.osd.visible = true
+    m.osdTimer.control = "stop"
 end sub
+
+function seekCancel(why as string) as boolean
+    if m.seekBack < 0 then return false
+    m.seekBack = -1
+    m.seekApplyT = -1
+    m.seekTimer.control = "stop"
+    dbg("PLAY", "seek cancelled: " + why)
+    showOsd()
+    return true
+end function
+
+sub onSeekTimer()
+    seekCancel("15 s without presses")
+end sub
+
+sub seekApply()
+    b = m.seekBack
+    m.seekBack = -1
+    m.seekTimer.control = "stop"
+    if b < 0 or m.playingIx < 0 then return
+    dbg("PLAY", "seek: OK at " + b.ToStr() + " s back")
+    if b < 30 then
+        playChannel(m.playingIx)        ' "now" — live / «сейчас» — эфир
+        return
+    end if
+    m.seekApplyT = CreateObject("roDateTime").AsSeconds() - b
+    m.epgSvc.atReq = { key: epgKeyOf(m.channels[m.playingIx]), t: m.seekApplyT, id: "apply" }
+end sub
+
+' The programme at the target came from the service / Передача в момент цели пришла от службы
+sub seekAtAns(a as object)
+    if a.id = "label" then
+        if m.seekBack < 0 or a.t <> m.seekReqT then return
+        m.seekProg = a.item
+        showSeekOsd()
+    else if a.id = "apply" then
+        if a.t <> m.seekApplyT or m.playingIx < 0 then return
+        m.seekApplyT = -1
+        it = a.item
+        ' No guide: a one-hour slot from the chosen place / Программы нет — свой час от выбранного места
+        if it = invalid then it = { s: a.t, e: a.t + 3600, t: m.channels[m.playingIx].t }
+        playArchiveAt(m.playingIx, it.s, it.e, it.t, a.t - it.s)
+    end if
+end sub
+
+' "Live" / "Archive: -0:45:34" / "Archive: -1 day 0:45:34"
+' «Эфир» / «Архив: -0:45:34» / «Архив: -1 день и 0:45:34»
+function seekLabel(b as integer) as string
+    if b <= 0 then return m.S.seekLive
+    d = b \ 86400
+    r = b mod 86400
+    hms = (r \ 3600).ToStr() + ":" + epgPad2((r \ 60) mod 60) + ":" + epgPad2(r mod 60)
+    if d = 0 then return m.S.seekArch.Replace("{t}", hms)
+    return m.S.seekArchDays.Replace("{d}", d.ToStr()).Replace("{w}", dayWord(d)).Replace("{t}", hms)
+end function
+
+' 1 день / 2 дня / 5 дней (English and Spanish have the same word for "few" and "many")
+function dayWord(n as integer) as string
+    m10 = n mod 10
+    m100 = n mod 100
+    if m10 = 1 and m100 <> 11 then return m.S.dayOne
+    if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14) then return m.S.dayFew
+    return m.S.dayMany
+end function
 
 ' "1:05:07" / "5:07"
 function mmss(sec as integer) as string
@@ -173,7 +268,8 @@ sub playStream(ix as integer, url as string, live as boolean)
     if ch.rf <> "" then headers.push("Referer:" + ch.rf)
     if headers.Count() > 0 then c.HttpHeaders = headers
     m.playingIx = ix
-    m.seekTarget = -1
+    m.seekBack = -1
+    m.seekApplyT = -1
     m.seekTimer.control = "stop"
     ' 1.4.1: remember the category the playback was started from (for the mark in the group list)
     ' 1.4.1: запоминаем категорию, из которой запустили (для отметки в списке групп)
@@ -491,6 +587,10 @@ end sub
 
 sub showOsd()
     if m.playingIx < 0 then return
+    if m.seekBack >= 0 then
+        showSeekOsd()
+        return
+    end if
     ch = m.channels[m.playingIx]
     m.osdTitle.text = (m.playingIx + 1).ToStr() + "   " + ch.t
     g = ch.g
@@ -504,6 +604,11 @@ sub showOsd()
     end if
     if m.videoState = "error" then g = m.lastError
     m.osdSub.text = g
+    ' 1.6.0: where the show is: "Live" / "Archive: -0:45:34" (channels with an archive)
+    ' 1.6.0: где показ: «Эфир» / «Архив: -0:45:34» (каналы с архивом)
+    h = m.S.hintFull
+    if m.videoState = "playing" and archInfoPlaying() <> invalid then h = seekLabel(curBack()) + "      " + h
+    m.osdHint.text = h
     m.osd.visible = true
     m.osdTimer.control = "stop"
     m.osdTimer.control = "start"

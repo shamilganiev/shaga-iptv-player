@@ -40,8 +40,9 @@ var Player = {
   liveEver: false,  // эфир хоть раз пошёл
   playAuto: false,  // следующий start — перезапуск, а не новый выбор
   restartAt: 0,     // последний автоперезапуск (ошибка и конец потока приходят парой)
-  seekTarget: null, // 1.5.1: накопленная перемотка архива, секунды от начала передачи
-  seekTimer: null,
+  seekBack: null,   // 1.6.0: цель перемотки — секунды назад от «сейчас» (0 — эфир); null — нет
+  seekTimer: null,  // цель отменяется через 15 с без нажатий
+  SEEK_IDLE_MS: 15000,
   BUF_MS: 25000,
 
   HLS_CONFIG: {
@@ -189,12 +190,13 @@ var Player = {
     this.waitT = 0;
     this.errText = '';
     clearTimeout(this.seekTimer);
-    this.seekTarget = null;
+    this.seekBack = null;
     // Новый канал (выбран пользователем): перезапуски эфира считаются заново
     if (!this.arch && !this.playAuto) { this.liveRetry = 0; this.liveEver = false; }
     this.playAuto = false;
     this.stages = {};
     this.hlsRetries = 0;
+    this.hlsLive = null;
     if (!this.arch) {                     // последний канал запоминается только для эфира
       Config.d.last = { name: ch.name, gid: this.gid };
       Config.save();
@@ -236,6 +238,7 @@ var Player = {
     });
     hls.on(E.LEVEL_LOADED, function (_, d) {
       var det = d.details;
+      self.hlsLive = !!det.live;     // 1.6.0: hls.js даёт эфиру конечную длительность — различаем по списку
       self.stage('hls:level', 'сегменты по ' + det.targetduration + ' с, в списке ' + det.fragments.length +
         (det.live ? ', эфир' : ''));
     });
@@ -357,24 +360,86 @@ var Player = {
     return false;
   },
 
-  // 1.5.1: кнопки перемотки: цель копится и видна на плашке, поток перезапускается один раз
-  // через 0,9 с после последнего нажатия (в 1.5.0 каждое нажатие перезапускало поток)
+  // ---------- 1.6.0: перемотка на полном экране ----------
+  // Нажатия только двигают цель (влево/вправо ±1 мин, перемотка ±10 мин) и показывают её на плашке:
+  // «Эфир» или «Архив: −0:45:34» (больше суток — «−1 день и 0:45:34»). Поток с выбранного места
+  // запускает только OK: цель «сейчас» — эфир, иначе — архив с этого времени. Back или 15 с без
+  // нажатий — цель отменяется. Работает в эфире канала с архивом и в архиве.
+  archInfo: function () {
+    if (!this.ch) return null;
+    var pl = Playlists.byId(App.plId);
+    return Catchup.info(this.ch, pl && pl.arch);
+  },
+
+  // Где показ сейчас: секунды назад от «сейчас» (эфир — 0)
+  curBack: function () {
+    if (!this.arch) return 0;
+    return Math.max(0, Math.floor(Date.now() / 1000) - (this.arch.s + this.archPos()));
+  },
+
   seekKey: function (delta) {
-    var a = this.arch, self = this;
-    if (!a || !this.ch) return;
-    var now = Math.floor(Date.now() / 1000), maxP = Math.min(a.e - a.s - 30, now - 30 - a.s);
-    var base = this.seekTarget != null ? this.seekTarget : this.archPos();
-    this.seekTarget = Math.max(0, Math.min(base + delta, maxP));
+    var info = this.archInfo(), self = this;
+    if (!info) { this.drawBanner(); this.showBanner(); return; }
+    var base = this.seekBack != null ? this.seekBack : this.curBack();
+    this.seekBack = Math.max(0, Math.min(base - delta, info.d * 86400));
+    this.drawBanner();
+    this.showBanner(true);
+    clearTimeout(this.seekTimer);
+    this.seekTimer = setTimeout(function () { self.seekCancel('15 с без нажатий'); }, this.SEEK_IDLE_MS);
+  },
+
+  seekCancel: function (why) {
+    if (this.seekBack == null) return false;
+    clearTimeout(this.seekTimer);
+    this.seekBack = null;
+    Log.info('Перемотка отменена: ' + why);
     this.drawBanner();
     this.showBanner();
+    return true;
+  },
+
+  // Передача канала в момент t (секунды), с учётом сдвига программы
+  progAt: function (t) {
+    var list = this.ch ? EPG.all(this.ch) : [], ms = t * 1000;
+    for (var i = 0; i < list.length; i++) if (list[i].s <= ms && ms < list[i].e) return list[i];
+    return null;
+  },
+
+  seekApply: function () {
+    var back = this.seekBack, ch = this.ch;
     clearTimeout(this.seekTimer);
-    this.seekTimer = setTimeout(function () {
-      var p = self.seekTarget;
-      self.seekTarget = null;
-      if (p == null || !self.arch) return;
-      self.archAuto = true;
-      self.playArchive(self.list, self.idx, self.gid, { s: self.arch.s * 1000, e: self.arch.e * 1000, t: self.arch.t }, p);
-    }, 900);
+    this.seekBack = null;
+    if (back == null || !ch) return;
+    Log.info('Перемотка: OK на ' + this.seekLabel(back));
+    if (back < 30) { this.archAuto = false; this.start(ch); return; }       // «сейчас» — эфир
+    var now = Math.floor(Date.now() / 1000), at = now - back, p = this.progAt(at);
+    // Программы нет — своя «передача» на час от выбранного места / no guide: a one-hour slot
+    if (!p) p = { s: at * 1000, e: (at + 3600) * 1000, t: ch.name };
+    this.playArchive(this.list, this.idx, this.gid, p, at - Math.floor(p.s / 1000));
+  },
+
+  // «Эфир» / «Архив: −0:45:34» / «Архив: −1 день и 0:45:34»
+  seekLabel: function (back) {
+    back = Math.max(0, Math.floor(back));
+    if (!back) return t('seekLive');
+    var d = Math.floor(back / 86400), r = back % 86400;
+    var h = Math.floor(r / 3600), m = Math.floor(r / 60) % 60, x = r % 60;
+    var hms = h + ':' + (m < 10 ? '0' : '') + m + ':' + (x < 10 ? '0' : '') + x;
+    return d ? t('seekArchDays', { d: d, w: plural(d, t('dayForms')), t: hms }) : t('seekArch', { t: hms });
+  },
+
+  // Файл (VOD): перемотка сразу внутри файла, без перезапуска потока
+  isFile: function () {
+    var dur = this.video.duration;
+    if (this.arch || (this.hls && this.hlsLive !== false)) return false;
+    return isFinite(dur) && dur > 0;
+  },
+
+  seekFile: function (sec) {
+    var v = this.video;
+    v.currentTime = Math.max(0, Math.min(v.currentTime + sec, v.duration - 1));
+    this.drawBanner();
+    this.showBanner();
   },
 
   // 1.5.0: следующая передача после архивной. play — поток закончился, включить её;
@@ -490,7 +555,7 @@ var Player = {
       var at = document.createElement('span');
       at.className = 't';
       at.textContent = EPG.hm(a.s * 1000) + ' – ' + EPG.hm(a.e * 1000) + '   ' +
-        (this.seekTarget != null ? '→ ' + this.mmss(this.seekTarget) : this.mmss(this.archPos())) + ' / ' + this.mmss(a.e - a.s);
+        this.mmss(this.archPos()) + ' / ' + this.mmss(a.e - a.s);
       bp.appendChild(at);
     } else if (pr) {
       bp.appendChild(document.createTextNode(pr.t));
@@ -498,11 +563,24 @@ var Player = {
       tm.className = 't';
       tm.textContent = EPG.hm(pr.s) + ' – ' + EPG.hm(pr.e);
       bp.appendChild(tm);
+    } else if (this.isFile()) {
+      var ft = document.createElement('span');
+      ft.className = 't';
+      ft.textContent = this.mmss(this.video.currentTime) + ' / ' + this.mmss(this.video.duration);
+      bp.appendChild(ft);
     }
     var st = $('bStatus');
-    st.classList.toggle('err', this.state === 'error');
+    st.classList.toggle('err', this.state === 'error' && this.seekBack == null);
+    st.classList.toggle('seek', this.seekBack != null);
+    if (this.seekBack != null) {
+      // 1.6.0: цель перемотки и передача в тот момент; OK — смотреть
+      var tp = this.seekBack >= 30 ? this.progAt(Math.floor(Date.now() / 1000) - this.seekBack) : null;
+      st.textContent = '→ ' + this.seekLabel(this.seekBack) + '\n' + (tp ? EPG.hm(tp.s) + ' ' + tp.t + ' · ' : '') + t('seekOk');
+      return;
+    }
     st.textContent = this.state === 'loading' ? t('stConnecting')
-      : this.state === 'error' ? (this.errText || t('stError')) : '';
+      : this.state === 'error' ? (this.errText || t('stError'))
+      : this.state === 'playing' && this.archInfo() ? this.seekLabel(this.curBack()) : '';
   },
 
   // sticky = не прятать (подключение, ошибка)
@@ -547,26 +625,31 @@ var Player = {
   onKey: function (code) {
     switch (code) {
       // «Как по списку» (по умолчанию): вверх — к меньшему номеру. «Классика»: вверх — к большему.
-      case K.CHUP: case K.UP: this.step(Config.d.zapInvert ? -1 : 1); return true;
-      case K.CHDN: case K.DOWN: this.step(Config.d.zapInvert ? 1 : -1); return true;
+      case K.CHUP: case K.UP: this.seekCancel('переключение канала'); this.step(Config.d.zapInvert ? -1 : 1); return true;
+      case K.CHDN: case K.DOWN: this.seekCancel('переключение канала'); this.step(Config.d.zapInvert ? 1 : -1); return true;
       case K.OK:
-        if (this.state === 'error') { if (this.arch) this.seekArchive(0); else this.start(this.ch); }
+        if (this.seekBack != null) this.seekApply();      // 1.6.0: OK запускает выбранное место
+        else if (this.state === 'error') { if (this.arch) this.seekArchive(0); else this.start(this.ch); }
         else App.show('browser', { fromPlayer: true });
         return true;
-      case K.BACK: App.show('browser', { fromPlayer: true }); return true;
-      // В архиве: влево/вправо — минута, перемотка — 5 минут
+      case K.BACK:
+        if (!this.seekCancel('Back')) App.show('browser', { fromPlayer: true });
+        return true;
+      // 1.6.0: эфир с архивом и архив — влево/вправо ±1 мин, перемотка ±10 мин (до OK — только цель);
+      // файлы — ±10 с / ±30 с сразу
       case K.LEFT: case K.RIGHT:
-        if (this.arch) this.seekKey(code === K.LEFT ? -60 : 60);
-        else { this.drawBanner(); this.showBanner(); }
+        if (this.isFile()) this.seekFile(code === K.LEFT ? -10 : 10);
+        else this.seekKey(code === K.LEFT ? -60 : 60);
         return true;
       case K.REW: case K.FF:
-        if (this.arch) this.seekKey(code === K.REW ? -300 : 300);
+        if (this.isFile()) this.seekFile(code === K.REW ? -30 : 30);
+        else this.seekKey(code === K.REW ? -600 : 600);
         return true;
       case K.PAUSE: this.clockStop(); this.video.pause(); this.drawBanner(); this.showBanner(true); return true;
       case K.PLAY: if (this.video.paused) { var pp = this.video.play(); if (pp && pp.catch) pp.catch(function () {}); } this.showBanner(); return true;
       case K.YELLOW: if (this.ch) { App.toggleFav(this.ch); this.drawBanner(); this.showBanner(); } return true;
       case K.BLUE: App.show('settings'); return true;
-      case K.STOP: this.restart(); return true;     // 1.5.0: Stop — перезапуск потока
+      case K.STOP: this.seekCancel('Stop'); this.restart(); return true;     // 1.5.0: Stop — перезапуск потока
     }
     return false;
   }

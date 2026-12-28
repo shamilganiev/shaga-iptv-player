@@ -8,7 +8,8 @@
 <component name="EpgService" extends="Task">
     <interface>
         <!-- { action: "load", url, force, keys: { channelKey: normalizedName },
-             depth: { channelKey: archive days } (1.5.0) } -->
+             depth: { channelKey: archive days } (1.5.0), shift: { channelKey: seconds } (1.6.0) };
+             { action: "shift", shift } (1.6.0) — new guide shifts / новые сдвиги программы -->
         <field id="cmd" type="assocarray" alwaysNotify="true" />
         <!-- { state: "none"|"nourl"|"loading"|"ready"|"error", channels, updated, error,
              loadedAt, refreshing, prog: "60/190" MB (1.5.0) } -->
@@ -43,6 +44,10 @@
         <!-- 1.5.0: следующая передача для архива -->
         <field id="nextReq" type="assocarray" alwaysNotify="true" />
         <field id="nextAns" type="assocarray" />
+        <!-- 1.6.0: programme on air at time t (full-screen seek): { key, t, id } -> { key, t, id, item } -->
+        <!-- 1.6.0: передача в момент t (перемотка на полном экране) -->
+        <field id="atReq" type="assocarray" alwaysNotify="true" />
+        <field id="atAns" type="assocarray" />
     </interface>
     <script type="text/brightscript" uri="EpgService.brs" />
     <script type="text/brightscript" uri="EpgParse.brs" />

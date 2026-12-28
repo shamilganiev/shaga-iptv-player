@@ -21,7 +21,7 @@ function isInput(el) {
 }
 
 var App = {
-  version: '1.5.1',
+  version: '1.6.0',
   PRIVACY_URL: 'https://shamilganiev.github.io/shaga-iptv-player/privacy.html',
   SUPPORT_URL: 'https://github.com/shamilganiev/shaga-iptv-player/issues',
   MAX_FAV: 200,
@@ -70,7 +70,7 @@ var App = {
     });
     setInterval(function () { App.checkLocks(); }, 30000);
     // Программа передач: перерисовка после загрузки и раз в минуту (сменилась передача, сдвинулся прогресс)
-    EPG.onUpdate = function () { Browser.refreshEpg(); if (Settings.mode === 'main' && App.screen === Settings) Settings.draw(); };
+    EPG.onUpdate = function () { App.refreshFind(false); Browser.refreshEpg(); if (Settings.mode === 'main' && App.screen === Settings) Settings.draw(); };
     // 1.5.0: ход загрузки программы — в строке Настроек
     EPG.onProgress = function () { if (Settings.mode === 'main' && App.screen === Settings) Settings.draw(); };
     setInterval(function () {
@@ -344,9 +344,11 @@ var App = {
   // прошедшие (по времени), в эфире, будущие (по времени).
   // days: 1, 3 или 0 — глубина архива каждого канала (сутки у каналов без архива).
   // 1.5.0: описаний в памяти нет — поиск в описаниях читает весь файл через сеть (EPG.scanDesc).
-  runFind: function (kind, q, days) {
+  // silent (1.6.0) — пересчёт после обновления программы: без окон, курсор остаётся на месте
+  runFind: function (kind, q, days, silent) {
     var self = this, rx = Text.findRegex(q);
     if (!rx) return;
+    if (!silent) this.histAdd(kind, q, days || 0);
     if (EPG.state !== 'ready' && EPG.state !== 'loading') {
       Confirm.open(t('findTitle'), [{ label: t('ok') }], null,
         t(EPG.state === 'nourl' ? 'epgNoSource' : EPG.state === 'error' ? 'epgError' : 'epgLoading'));
@@ -387,15 +389,16 @@ var App = {
         Log.info('Поиск desc: найдено ' + r.total + ' за ' + (Date.now() - t0) + ' мс' + (r.err ? ', ошибка ' + r.err : '') + (r.stopped ? ', остановлен' : ''));
         if (r.err) { Confirm.open(t('findDesc'), [{ label: t('ok') }], null, t('findErrNet')); return; }
         // Передача из памяти (с местом в файле), если она там есть / the stored programme if it is there
+        // 1.6.0: время в файле — без сдвига, у передачи в памяти — со сдвигом программы канала
         r.found.forEach(function (f) {
           var ch = chOf[f.key], mem = null;
-          EPG.all(ch).forEach(function (p) { if (p.s === f.p.s) mem = p; });
+          EPG.all(ch).forEach(function (p) { if ((p.raw || p).s === f.p.s) mem = p; });
           if (mem && !mem.d) mem.d = f.p.d;
-          add(ch, mem || f.p);
+          add(ch, mem || EPG.shifted(f.p, EPG.shiftMs(ch)));
         });
         total = r.total;
         if (r.stopped && !found.length) { Confirm.open(t('findDesc'), [{ label: t('ok') }], null, t('findStopped')); return; }
-        self.showFound(kind, q, found, total);
+        self.showFound(kind, q, found, total, days);
       });
       return;
     }
@@ -404,28 +407,80 @@ var App = {
         if (p.e > lo[key] && rx.test(p.t)) add(chOf[key], p);
       });
     });
-    Log.info('Поиск ' + kind + ' «' + Text.norm(q) + '», дней ' + days + ': найдено ' + total + ' за ' + (Date.now() - t0) + ' мс');
-    this.showFound(kind, q, found, total);
+    Log.info('Поиск ' + kind + ' «' + Text.norm(q) + '», дней ' + days + ': найдено ' + total + ' за ' + (Date.now() - t0) + ' мс' + (silent ? ' (пересчёт)' : ''));
+    this.showFound(kind, q, found, total, days, silent);
   },
 
-  showFound: function (kind, q, found, total) {
+  showFound: function (kind, q, found, total, days, silent) {
     if (found.length > 300) { found.sort(function (a, b) { return a.dist - b.dist; }); found = found.slice(0, 300); }
     found.sort(function (a, b) { return a.cat - b.cat || a.p.s - b.p.s; });
+    if (silent) {
+      if (!found.length) { this.find.progs.forEach(function (p) { p.gone = true; }); this.find.src = EPG.byKey; return; }
+      this.find = { q: q, kind: kind, total: total, days: days, src: EPG.byKey,
+                    chans: found.map(function (f) { return f.ch; }), progs: found.map(function (f) { return f.p; }) };
+      return;
+    }
     if (!found.length) {
       Confirm.open(t('findTitle'), [{ label: t('ok') }], null,
         t('noResults', { q: q }) + (EPG.state === 'loading' ? ' ' + t('epgLoading') : ''));
       return;
     }
-    this.find = { q: q, kind: kind, total: total,
+    this.find = { q: q, kind: kind, total: total, days: days || 0, src: EPG.byKey,
                   chans: found.map(function (f) { return f.ch; }), progs: found.map(function (f) { return f.p; }) };
     if (this.screen !== Browser) this.show('browser');
     Browser.showFind();
+  },
+
+  // 1.6.0: результаты поиска передач после обновления программы (или смены сдвига):
+  // по названиям — молча ищем заново; в описаниях (файл через сеть заново не читаем) — передачи
+  // связываются с новой программой, исчезнувшие помечаются, сверху — «Результаты от прежней программы»
+  refreshFind: function (force) {
+    var f = this.find;
+    if (!f || EPG.state !== 'ready' || (!force && f.src === EPG.byKey)) return;
+    var bi = Browser.gid === '__find' ? Browser.chans.index : -1;
+    var keep = bi >= 0 && f.chans[bi] ? { n: f.chans[bi].name, s: (f.progs[bi].raw || f.progs[bi]).s } : null;
+    if (f.kind === 'title') this.runFind('title', f.q, f.days, true);
+    else {
+      var changed = f.src !== EPG.byKey;
+      f.progs = f.progs.map(function (p, i) {
+        var ch = f.chans[i], raw = p.raw || p, hit = null;
+        EPG.all(ch).forEach(function (q) { var r = q.raw || q; if (r.s === raw.s && r.t === raw.t) hit = q; });
+        if (hit) { if (!hit.d && raw.d) hit.d = raw.d; return hit; }
+        var g = EPG.shifted(p.raw ? p.raw : p, EPG.shiftMs(ch));
+        if (changed) { g = Object.create(g); g.gone = true; }
+        return g;
+      });
+      if (changed) f.old = true;
+      f.src = EPG.byKey;
+      Log.info('Поиск desc: результаты связаны с ' + (changed ? 'новой программой' : 'новым сдвигом'));
+    }
+    Browser.findChanged(keep);
+  },
+
+  // ---------- 1.6.0: история поиска (до 10 запросов каждого вида) ----------
+  histAdd: function (kind, q, days) {
+    var h = Config.d.findHist || (Config.d.findHist = {}), l = h[kind] || (h[kind] = []), n = Text.norm(q);
+    l = l.filter(function (x) { return Text.norm(x.q) !== n; });
+    l.unshift(kind === 'chan' ? { q: q } : { q: q, d: days || 0 });
+    h[kind] = l.slice(0, 10);
+    Config.save();
+  },
+  histDel: function (kind, q) {
+    var h = Config.d.findHist || {};
+    h[kind] = (h[kind] || []).filter(function (x) { return x.q !== q; });
+    Config.save();
+  },
+  histClear: function () {
+    Config.d.findHist = { chan: [], title: [], desc: [] };
+    Config.save();
+    Log.info('История поиска очищена');
   },
 
   runSearch: function (q) {
     // 1.4.0: маски * и ?, транслит; скрытые, закрытые и группы 18+ не ищутся
     var self = this, rx = Text.findRegex(q);
     if (!rx) return;
+    this.histAdd('chan', q);
     var res = this.channels.filter(function (ch) { return self.searchable(ch) && rx.test(ch.name); });
     Log.info('Поиск каналов «' + Text.norm(q) + '» → ' + res.length);
     if (!res.length) {

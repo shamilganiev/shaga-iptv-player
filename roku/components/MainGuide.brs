@@ -69,7 +69,13 @@ sub onEpgList()
         ' 1.5.1: старых дней нет — первая строка говорит, где начинается архив канала
         info = archiveInfo(m.channels[m.progIx], currentArchive())
         if info <> invalid then
-            m.progItems = [{ more: false, s: 0, e: 0, t: m.S.archStart.Replace("{n}", info.d.ToStr()), d: "" }]
+            ' 1.5.2: the guide ends before the archive depth (the provider sent no more) — say so
+            ' 1.5.2: программа кончается раньше глубины архива (провайдер не прислал) — так и пишем
+            nowS = CreateObject("roDateTime").AsSeconds()
+            gap = (d.items[0].s > nowS - info.d * 86400 + 12 * 3600)
+            ht = m.S.archStart
+            if gap then ht = m.S.archGap
+            m.progItems = [{ more: false, gap: gap, s: 0, e: 0, t: ht.Replace("{n}", info.d.ToStr()), d: "" }]
             m.progItems.Append(d.items)
         end if
     end if
@@ -103,6 +109,7 @@ sub onEpgList()
     root.Update({ children: items }, true)
     m.progList.content = root
     showGuideNodes(true)
+    refreshInfoPanel()      ' 1.5.2: the header shows the channel of this guide / шапка — канал этой программы
     markPlaying()
     ' 1.4.0: from the search — the found programme in the middle of the list
     ' 1.4.0: из поиска — найденная передача в середине списка
@@ -163,12 +170,22 @@ sub onProgFocused()
     i = m.progList.itemFocused
     if i < 0 or i >= m.progItems.Count() then return
     if m.progItems[i].DoesExist("more") then
-        if m.progItems[i].more then m.progDesc.text = m.S.loadMoreHint else m.progDesc.text = m.S.archStartHint
+        if m.progItems[i].more then
+            m.progDesc.text = m.S.loadMoreHint
+        else if m.progItems[i].gap then
+            m.progDesc.text = m.S.archGapHint
+        else
+            m.progDesc.text = m.S.archStartHint
+        end if
         return
     end if
     ' Full title first (the list cuts long ones), then the description / Сначала полное название, потом описание
     d = m.progItems[i].t
     if m.progItems[i].d <> "" then d = d + ". " + m.progItems[i].d
+    ' 1.6.0: under the search results — a note about the old guide / пометка о прежней программе
+    if m.findPeek and m.findNote <> "" then
+        if m.findNote = m.S.findGone then d = m.findNote else d = m.findNote + ". " + d
+    end if
     m.progDesc.text = d
 end sub
 
@@ -342,7 +359,10 @@ end function
 ' ---------- context menu on * / контекстное меню по * ----------
 
 sub openContextMenu()
-    if m.catSub <> "" and m.focusArea = "cat" then return
+    if m.catSub <> "" and m.focusArea = "cat" then
+        openHistMenu()     ' 1.6.0
+        return
+    end if
     if m.focusArea = "prog" then
         i = m.progList.itemFocused
         if i < 0 or i >= m.progItems.Count() then return
@@ -376,7 +396,8 @@ sub openContextMenu()
             showContext(it.t, acts, { ix: ix, item: it, key: epgKeyOf(ch) })
             return
         end if
-        acts = []
+        ' 1.6.0: "Description" first, "Add to Favorites" second / «Описание» — первым, «В избранное» — вторым
+        acts = [{ a: "desc", t: m.S.ctxDesc }]
         ' 1.5.0: channels of 18+ groups do not go to Favorites / каналы групп 18+ в Избранное не попадают
         if not groupIsAdult(m.data, ch.g) then
             if m.favSet.DoesExist(ch.t) then
@@ -385,13 +406,16 @@ sub openContextMenu()
                 acts.push({ a: "fav", t: m.S.ctxFavAdd })
             end if
         end if
-        acts.push({ a: "desc", t: m.S.ctxDesc })
         acts.push({ a: "guide", t: m.S.ctxGuide })
         pr = epgNowOf(ix)
         now = CreateObject("roDateTime").AsSeconds()
         if pr <> invalid and archiveCovers(archiveInfo(ch, currentArchive()), pr.s, now) then
             acts.push({ a: "start", t: m.S.ctxFromStart })
         end if
+        sh = chShiftSec(ch)
+        st = m.S.ctxShift
+        if sh <> 0 then st = st + ": " + fmtShift(sh)
+        acts.push({ a: "shift", t: st })
         c = invalid
         if m.curCat >= 0 and m.curCat < m.cats.Count() then c = m.cats[m.curCat]
         if c = invalid or c.kind <> "group" then acts.push({ a: "group", t: m.S.ctxGoGroup })
@@ -437,6 +461,14 @@ sub onContextButton(b as integer, ctx as object)
         end if
     else if a = "group" then
         goToChannelGroup(ctx.ix)
+    else if a = "shift" then
+        openShiftDialog(ctx.ix, 0)
+    else if a = "histDel" then
+        histDel(ctx.hist.k, ctx.hist.q)
+        openSearchMenu(ctx.row)
+    else if a = "histClear" then
+        histClear()
+        openSearchMenu(0)
     else if a = "progdesc" then
         if ctx.key <> invalid then
             showDescription(ctx.item, ctx.key)
@@ -454,6 +486,118 @@ sub onContextButton(b as integer, ctx as object)
         else
             startPinCreate({ action: "setGroup", gi: ctx.gi, mode: "p", row: -1 })
         end if
+    end if
+end sub
+
+' ---------- 1.6.0: guide shift of a channel / сдвиг программы канала ----------
+
+' Seconds: own shift (hours, by the channel name) is above tvg-shift of the playlist
+' Секунды: свой сдвиг (часы, по названию канала) важнее tvg-shift из плейлиста
+function chShiftSec(ch as object) as integer
+    v = m.data.shifts[ch.t]
+    if v <> invalid then return CInt(v * 3600)
+    if ch.sh <> invalid then return ch.sh
+    return 0
+end function
+
+' "+5 h" / «+5 ч»
+function fmtShift(sec as integer) as string
+    if sec mod 3600 = 0 then
+        t = (sec \ 3600).ToStr()
+    else
+        t = Str(sec / 3600).Trim()
+    end if
+    if sec > 0 then t = "+" + t
+    return t + " " + m.S.hourShort
+end function
+
+' channel key -> seconds for the EpgService / ключ канала -> секунды для службы
+function shiftMap() as object
+    map = {}
+    if m.channels = invalid then return map
+    for each ch in m.channels
+        sh = chShiftSec(ch)
+        if sh <> 0 then map[epgKeyOf(ch)] = sh
+    end for
+    return map
+end function
+
+' The window asks the service which programme is "now" with this shift, then opens
+' Окно сначала спрашивает у службы, какая передача «сейчас» с этим сдвигом
+sub openShiftDialog(ix as integer, focus as integer)
+    m.shiftWant = { ix: ix, focus: focus }
+    m.epgSvc.atReq = { key: epgKeyOf(m.channels[ix]), t: CreateObject("roDateTime").AsSeconds(), id: "shift" }
+end sub
+
+sub showShiftDialog(it as dynamic)
+    w = m.shiftWant
+    m.shiftWant = invalid
+    if w = invalid or m.channels = invalid then return
+    ch = m.channels[w.ix]
+    sh = chShiftSec(ch)
+    nowLine = m.S.shiftNoProg
+    if it <> invalid then nowLine = m.S.shiftNow.Replace("{p}", hhmm(it.s) + " – " + hhmm(it.e) + "  " + it.t)
+    acts = [{ a: "plus" }, { a: "minus" }, { a: "zero" }]
+    buttons = [m.S.shiftPlus, m.S.shiftMinus, m.S.shiftZero]
+    if ch.sh <> invalid and ch.sh <> 0 and m.data.shifts[ch.t] <> invalid then
+        acts.push({ a: "pl" })
+        buttons.push(m.S.shiftPl.Replace("{v}", fmtShift(ch.sh)))
+    end if
+    buttons.push(m.S.shiftDone)
+    dlg = newMessageDialog(ch.t + " · " + m.S.ctxShift + ": " + fmtShift(sh), [m.S.shiftMsg, nowLine], buttons)
+    focusButton(dlg, w.focus)
+    showDialog(dlg, "shift", { ix: w.ix, acts: acts })
+end sub
+
+sub onShiftButton(b as integer, ctx as object)
+    closeDialog()
+    if b < 0 or b >= ctx.acts.Count() then return
+    ch = m.channels[ctx.ix]
+    sh = chShiftSec(ch)
+    a = ctx.acts[b].a
+    if a = "plus" then
+        sh = sh + 3600
+        if sh > 12 * 3600 then sh = 12 * 3600
+        setChannelShift(ctx.ix, sh)
+    else if a = "minus" then
+        sh = sh - 3600
+        if sh < -12 * 3600 then sh = -12 * 3600
+        setChannelShift(ctx.ix, sh)
+    else if a = "zero" then
+        setChannelShift(ctx.ix, 0)
+    else
+        setChannelShift(ctx.ix, invalid)
+    end if
+    openShiftDialog(ctx.ix, b)
+end sub
+
+' sec invalid = as in the playlist. Equal to tvg-shift (or 0 without it) — no own shift is kept.
+' sec invalid — как в плейлисте. Равный tvg-shift (или 0 без него) — свой сдвиг не хранится.
+sub setChannelShift(ix as integer, sec as dynamic)
+    ch = m.channels[ix]
+    pl = 0
+    if ch.sh <> invalid then pl = ch.sh
+    if sec = invalid or sec = pl then
+        m.data.shifts.Delete(ch.t)
+    else
+        m.data.shifts[ch.t] = sec / 3600
+    end if
+    storageSave(m.data)
+    dbg("UI", "guide shift #" + (ix + 1).ToStr() + ": " + fmtShift(chShiftSec(ch)))
+    m.epgSvc.cmd = { action: "shift", shift: shiftMap() }
+    m.epgAskedKey = ""
+    m.descCache = {}
+    if m.progIx = ix and m.progList.visible and not m.findPeek then openGuide(ix)
+    refreshFind(true)
+end sub
+
+sub onAtAns()
+    a = m.epgSvc.atAns
+    if a = invalid then return
+    if a.id = "shift" then
+        showShiftDialog(a.item)
+    else
+        seekAtAns(a)
     end if
 end sub
 
