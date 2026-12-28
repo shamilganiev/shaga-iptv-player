@@ -396,6 +396,14 @@ object Epg {
     private class Shifted(val src: List<Prog>, val ms: Long, val out: List<Prog>)
     private val shCache = HashMap<String, Shifted>()
 
+    // 0.7.1: the system asks for memory: drop what can be read again / система просит память
+    fun dropCaches() {
+        synchronized(descCache) { descCache.clear() }
+        synchronized(shCache) { shCache.clear() }
+        knownSrc = null
+        known = emptyMap()
+    }
+
     fun shifted(p: Prog, ms: Long): Prog = if (ms == 0L) p else Prog(p.s + ms, p.e + ms, p.t, p.d, p.off, p.cid, p.file())
 
     private fun dk(p: Prog): String = p.cid + "|" + p.file().s
@@ -736,21 +744,74 @@ object Epg {
     // the channel and the title are checked. null = could not (the short one stays).
     // Полное описание: ~18 КБ вокруг места передачи через HTTP Range; проверяются начало, канал
     // и название. null = не вышло (остаётся короткое).
+    // 0.7.1: the provider rebuilds the file every few hours and programmes move (as Roku/LG 1.3.7):
+    // a piece with programmes whose old places are known tells the shift; up to 5 requests.
+    // 0.7.1: провайдер пересобирает файл каждые несколько часов, передачи сдвигаются (как в Roku/LG
+    // 1.3.7): по передачам куска с известным старым местом берётся сдвиг; до 5 запросов.
     fun fullDesc(p: Prog): String? {
         p.raw?.let { return fullDesc(it) }     // 1.6.0: the file knows the time without the shift
         if (gz || !ranges || p.off < 0 || url.isEmpty()) return null
-        val a = maxOf(0L, p.off - 2048)
-        val c = open(url, "bytes=" + a + "-" + (a + 18431))
+        var off = p.off
+        val tried = HashSet<Long>()
+        var probe = 0
+        for (n in 1..6) {
+            if (!tried.add(off)) break
+            val r = readPiece(p, off) ?: return null
+            if (r.desc != null) {
+                if (n > 1) AppLog.i("EPG", "description: found after $n requests, moved by " + (off - p.off) + " bytes")
+                return r.desc
+            }
+            val sh = r.shift
+            off = if (sh != null) {
+                p.off + sh                        // the known programmes moved by sh / известные сдвинулись на sh
+            } else {
+                // No known programme in the piece: look 16 KB forward, then back, then further
+                // В куске нет известных передач: смотрим на 16 КБ вперёд, потом назад, потом дальше
+                probe++
+                p.off + (if (probe % 2 == 1) 1 else -1) * ((probe + 1) / 2) * 16384L
+            }
+            if (off < 0) break
+        }
+        AppLog.w("EPG", "description: the programme is not at its place (the file has changed)")
+        return null
+    }
+
+    private class Piece(val desc: String?, val shift: Long?)
+
+    // Old places of the stored programmes: "cid|start" -> byte / Старые места: "cid|начало" -> байт
+    @Volatile private var known: Map<String, Long> = emptyMap()
+    @Volatile private var knownSrc: Map<String, List<Prog>>? = null
+
+    private fun knownPlaces(): Map<String, Long> {
+        val src = byKey
+        if (knownSrc === src) return known
+        val m = HashMap<String, Long>()
+        for (l in src.values) for (q in l) if (q.off >= 0) m[q.cid + "|" + q.s] = q.off
+        known = m
+        knownSrc = src
+        return m
+    }
+
+    // ~18 KB around "off". desc = found; shift = how far the known programmes moved; null = stop.
+    // ~18 КБ вокруг «off». desc — нашли; shift — насколько сдвинулись известные передачи; null — стоп.
+    private fun readPiece(p: Prog, off: Long): Piece? {
+        val a = maxOf(0L, off - 2048)
+        val b = a + 18431
+        val c = open(url, "bytes=$a-$b")
         try {
             val code = c.responseCode
             if (code != 206) {
                 if (code == 200) ranges = false
-                AppLog.w("EPG", "description: HTTP $code, the server does not give pieces")
+                // 0.7.1: details for the log / подробности для журнала
+                AppLog.w("EPG", "description: HTTP $code for bytes=$a-$b, file " + fileSize + " bytes, Content-Range " +
+                    (c.getHeaderField("Content-Range") ?: "-") + (if (code == 200) ", the server does not give pieces" else ""))
                 return null
             }
             val bytes = c.inputStream.use { it.readBytes() }
             val cs = try { Charset.forName(charset) } catch (e: Exception) { Charsets.UTF_8 }
             val txt = String(bytes, cs)
+            val places = knownPlaces()
+            var shift: Long? = null
             var i = txt.indexOf("<programme")
             while (i >= 0) {
                 val end = txt.indexOf("</programme>", i)
@@ -759,17 +820,22 @@ object Epg {
                 val gt = el.indexOf('>')
                 if (gt > 0) {
                     val tag = el.substring(0, gt)
-                    if (EpgText.parseTime(EpgText.attr(tag, "start")) == p.s && EpgText.attr(tag, "channel") == p.cid) {
+                    val st = EpgText.parseTime(EpgText.attr(tag, "start"))
+                    val cid = EpgText.attr(tag, "channel")
+                    if (st == p.s && cid == p.cid) {
                         val body = el.substring(gt)
                         if (EpgText.decode(EpgText.inner(body, "title") ?: "") == p.t) {
-                            return EpgText.decode(EpgText.inner(body, "desc") ?: "")
+                            return Piece(EpgText.decode(EpgText.inner(body, "desc") ?: ""), null)
                         }
+                    }
+                    if (shift == null) {
+                        val old = places["$cid|$st"]
+                        if (old != null) shift = a + txt.substring(0, i).toByteArray(cs).size - old
                     }
                 }
                 i = txt.indexOf("<programme", end)
             }
-            AppLog.w("EPG", "description: the programme is not at its place (the file has changed)")
-            return null
+            return Piece(null, shift)
         } finally {
             c.disconnect()
         }

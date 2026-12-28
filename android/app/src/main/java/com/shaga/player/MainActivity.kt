@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity(), NavHost {
     }
     private var arch: ArchSession? = null
     private var seekBack = -1L           // 1.6.0: seek target, s back from now (0 = live); -1 = none / цель перемотки
+    private var seekFrom = 0L            // 0.7.1: where the show was at the first press, s back / где был показ при первом нажатии
     private val seekIdle = Runnable { seekCancel("15 s without presses") }
 
     // 1.5.0 / 1.5.1: looking after the stream: restart on an error, on the end of a live stream or
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity(), NavHost {
     private var okDown = false       // OK is being held (pressed in our window) / OK удерживается (нажат в нашем окне)
     private var okLong = false       // the long press has already worked / долгое нажатие уже сработало
     private var winOkDown = false    // OK was pressed in our window / OK нажат в нашем окне
+    private var winOkLong = false    // 0.7.1: the long press in our window has worked / долгое OK в окне сработало
     private var settingsPinOk = false // the PIN was entered once in this visit of Settings / PIN введён в этот заход в Настройки
 
     // Background update of the playlist after the start of the video.
@@ -262,8 +264,17 @@ class MainActivity : ComponentActivity(), NavHost {
             if (digit < 0 && k == null) return super.dispatchKeyEvent(event)
             okDown = false
             if (k == NavKey.OK) {
+                val long = popup?.onLong
                 if (first) {
                     winOkDown = true
+                    winOkLong = false
+                } else if (down && winOkDown && !winOkLong && long != null && event.eventTime - event.downTime >= Config.LONG_PRESS_MS) {
+                    // 0.7.1: long OK on an item of our window / долгое OK на пункте нашего окна
+                    winOkLong = true
+                    popup?.let { long(it.sel) }
+                } else if (up && winOkDown && winOkLong) {
+                    winOkDown = false
+                    winOkLong = false
                 } else if (up && winOkDown) {
                     winOkDown = false
                     when {
@@ -289,6 +300,12 @@ class MainActivity : ComponentActivity(), NavHost {
             if (first) longOk()
             return true
         }
+
+        // 0.7.1: colour keys, as on LG: red — the menu, green — the start of the programme (full
+        // screen), yellow — favourites, blue — Settings.
+        // 0.7.1: цветные кнопки, как на LG: красная — меню, зелёная — начало передачи (полный экран),
+        // жёлтая — избранное, синяя — Настройки.
+        if (ui.screen == Screen.MAIN && colorKey(code, first)) return true
 
         // Media keys: rewind and pause for the archive and files.
         // Медиакнопки: перемотка и пауза для архива и файлов.
@@ -343,6 +360,24 @@ class MainActivity : ComponentActivity(), NavHost {
             }
             Screen.LOADING -> {}
         }
+    }
+
+    private fun colorKey(code: Int, first: Boolean): Boolean {
+        when (code) {
+            KeyEvent.KEYCODE_PROG_RED -> { if (first && !nav.fullscreen) longOk() }
+            KeyEvent.KEYCODE_PROG_GREEN -> { if (first && nav.fullscreen) { seekProgStart(); nav.showInfo() } }
+            KeyEvent.KEYCODE_PROG_YELLOW -> if (first) {
+                val ch = if (nav.fullscreen) nav.playing
+                    else if (nav.column == Pane.CHANNELS) nav.shown?.channels?.getOrNull(nav.chanSel) else null
+                if (ch != null) {
+                    if (ch.name in Storage.favorites || Protection.general(ch.group)) toggleFavorite(ch)
+                    else toast(S.t("favNoAdult"))
+                }
+            }
+            KeyEvent.KEYCODE_PROG_BLUE -> { if (first) openSettings() }
+            else -> return false
+        }
+        return true
     }
 
     private fun longOk() {
@@ -740,6 +775,22 @@ class MainActivity : ComponentActivity(), NavHost {
 
     override fun nowMs(): Long = System.currentTimeMillis()
 
+    // ---------- 0.7.1: memory, as the Roku memory monitor / память, как монитор памяти Roku ----------
+    private fun memLine(): String {
+        val rt = Runtime.getRuntime()
+        val used = rt.totalMemory() - rt.freeMemory()
+        return "app memory used " + (used * 100 / rt.maxMemory()) + "% of " + (rt.maxMemory() shr 20) + " MB"
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        AppLog.w("MEM", "the system asks for memory, level $level; " + memLine())
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            Epg.dropCaches()
+            AppLog.i("MEM", "description cache dropped; " + memLine())
+        }
+    }
+
 
     // ---------- the TV guide / программа передач ----------
 
@@ -827,6 +878,12 @@ class MainActivity : ComponentActivity(), NavHost {
             var result: EpgResult? = null
             var error = ""
             withContext(Dispatchers.IO) {
+                // 0.7.1: the guide is parsed with a low priority, so that the screen and the search
+                // do not wait for it (it took 200% of the processor)
+                // 0.7.1: программа разбирается с низким приоритетом, чтобы экран и поиск её не ждали
+                val tid = android.os.Process.myTid()
+                val oldPri = android.os.Process.getThreadPriority(tid)
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
                 try {
                     result = Epg.download(link, channels, depth, { part, bytes, total ->
                         // The first load shows what is parsed every 20 MB / Первая загрузка показывает разобранное каждые 20 МБ
@@ -849,6 +906,8 @@ class MainActivity : ComponentActivity(), NavHost {
                     error = e.code + if (e.status > 0) " " + e.status else ""
                 } catch (e: Exception) {
                     error = e.javaClass.simpleName + ": " + (e.message ?: "")
+                } finally {
+                    android.os.Process.setThreadPriority(oldPri)
                 }
                 val r = result
                 if (r != null && seq == epgSeq) {
@@ -865,6 +924,7 @@ class MainActivity : ComponentActivity(), NavHost {
             if (result != null) {
                 ui.epgState = "ready"
                 AppLog.i("EPG", "ready: " + Epg.channelsWith + " channels with a guide out of " + channels.size)
+                AppLog.i("MEM", memLine())
                 scheduleEpgRefresh(Epg.REFRESH_MS)
             } else {
                 AppLog.e("EPG", "not loaded: " + error)
@@ -1144,11 +1204,64 @@ class MainActivity : ComponentActivity(), NavHost {
             return
         }
         val base = if (seekBack >= 0) seekBack else curBack()
+        if (seekBack < 0) seekFrom = base
         seekBack = (base - d * archStep).coerceIn(0L, info.d * 86400L)
         handler.removeCallbacks(seekIdle)
         handler.postDelayed(seekIdle, 15_000L)
         nav.showInfo()
         updatePosition()
+    }
+
+    // 0.7.1: target = the start of the programme the show (or the target) is in; once more —
+    // the start of the previous one. Like any seek it waits for OK. Files: 15 s back.
+    // 0.7.1: цель — начало передачи, в которой показ (или цель); ещё раз — начало предыдущей.
+    // Как любая перемотка, ждёт OK. Файлы — 15 с назад.
+    override fun seekProgStart() {
+        val ch = nav.playing ?: return
+        if (arch == null && engine.isFile()) {
+            engine.seekBy(-15_000L)
+            nav.showInfo()
+            updatePosition()
+            return
+        }
+        val info = playingInfo()
+        if (info == null) {
+            nav.showInfo()
+            return
+        }
+        val nowS = System.currentTimeMillis() / 1000
+        val cur = if (seekBack >= 0) seekBack else curBack()
+        val at = nowS - cur
+        var p = progAt(ch, at)
+        if (p != null && at - p.s / 1000 < 5) p = progAt(ch, p.s / 1000 - 1) ?: p
+        if (p == null) {
+            AppLog.i("PLAY", "seek: no programme for the start")
+            nav.showInfo()
+            return
+        }
+        if (seekBack < 0) seekFrom = cur
+        seekBack = (nowS - p.s / 1000).coerceIn(0L, info.d * 86400L)
+        AppLog.i("PLAY", "seek: start of the programme " + TimeText.hm(p.s))
+        handler.removeCallbacks(seekIdle)
+        handler.postDelayed(seekIdle, 15_000L)
+        nav.showInfo()
+        updatePosition()
+    }
+
+    // "-0:12:00" / "+0:03:00" / "-1 day 0:12:00": the shift from the place that played
+    // «-0:12:00» / «+0:03:00» / «-1 день и 0:12:00»: сдвиг от места, которое играло
+    private fun shiftText(d: Long): String {
+        val a = Math.abs(d)
+        val days = a / 86400
+        val r = a % 86400
+        val hms = (r / 3600).toString() + ":" + "%02d".format(r / 60 % 60) + ":" + "%02d".format(r % 60)
+        val sign = if (d > 0) "-" else if (d < 0) "+" else "±"
+        if (days == 0L) return sign + hms
+        val n = days.toInt()
+        val m10 = n % 10
+        val m100 = n % 100
+        val w = S.t(if (m10 == 1 && m100 != 11) "dayOne" else if (m10 in 2..4 && (m100 < 12 || m100 > 14)) "dayFew" else "dayMany")
+        return sign + n + " " + w + " " + hms
     }
 
     override fun seekPending(): Boolean = seekBack >= 0
@@ -1214,11 +1327,16 @@ class MainActivity : ComponentActivity(), NavHost {
             KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> -1
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> 0
             KeyEvent.KEYCODE_MEDIA_STOP -> 2
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> 3      // 0.7.1: start of the programme / начало передачи
             else -> return false
         }
         if (!first || nav.playing == null) return true
         // 1.5.0: Stop restarts the stream (the archive from the same place).
         // 1.5.0: Stop перезапускает поток (архив — с того же места).
+        if (d == 3) {
+            if (nav.fullscreen) seekProgStart()
+            return true
+        }
         if (d == 2) {
             seekCancel("Stop")
             val a = arch
@@ -1257,7 +1375,7 @@ class MainActivity : ComponentActivity(), NavHost {
     private fun updatePosition() {
         if (!nav.fullscreen) {
             if (ui.posFrac >= 0f) ui.posFrac = -1f
-            if (ui.seekText.isNotEmpty()) ui.seekText = ""
+            if (ui.seekText.isNotEmpty()) { ui.seekText = ""; ui.seekShift = "" }
             return
         }
         // 1.6.0: the seek target until OK, and where the show is ("Live" / "Archive: -0:45:34")
@@ -1267,8 +1385,10 @@ class MainActivity : ComponentActivity(), NavHost {
             val tp = if (seekBack >= 30) progAt(pc, System.currentTimeMillis() / 1000 - seekBack) else null
             ui.seekText = "→ " + seekLabel(seekBack) + (if (tp != null) "   ·   " + TimeText.hm(tp.s) + " " + tp.t else "") +
                 "\n" + S.t("seekOk")
+            ui.seekShift = S.t("seekShift").replace("{v}", shiftText(seekBack - seekFrom))
         } else if (ui.seekText.isNotEmpty()) {
             ui.seekText = ""
+            ui.seekShift = ""
         }
         ui.whereText = if (pc != null && ui.playState == PlayState.PLAYING && playingInfo() != null) seekLabel(curBack()) else ""
         val a = arch
@@ -1759,6 +1879,7 @@ class MainActivity : ComponentActivity(), NavHost {
             acts.add(S.t("findDesc") to { searchInput(2) })
         }
         val depth = mapOf(1 to S.t("depth1"), 3 to S.t("depth3"), 0 to S.t("depthMax"))
+        val histAt = HashMap<Int, Pair<String, Storage.Hist>>()
         var any = false
         for ((kind, list) in Storage.findHist) {
             if (kind != "chan" && !epg) continue
@@ -1767,6 +1888,7 @@ class MainActivity : ComponentActivity(), NavHost {
                 val k = when (kind) { "title" -> 1; "desc" -> 2; else -> 0 }
                 val label = S.t(when (k) { 1 -> "histTitle"; 2 -> "histDesc"; else -> "histChan" }) + ": " + h.q +
                     if (k == 0) "" else " · " + (depth[h.d] ?: "")
+                histAt[acts.size] = kind to h
                 acts.add(label to {
                     AppLog.i("UI", "search history: $kind")
                     if (k == 0) runSearch(h.q) else runFind(k, h.q, h.d)
@@ -1783,7 +1905,21 @@ class MainActivity : ComponentActivity(), NavHost {
             AppLog.i("UI", "search history cleared")
         })
         acts.add(S.t("cancel") to {})
-        showPopup(Popup("search kind", S.t("svcSearch"), "", acts.map { PopItem(it.first) }, if (epg) searchKind else 0, { acts[it].second() }))
+        // 0.7.1: long OK on a history row — remove it / долгое OK на строке истории — удалить её
+        showPopup(Popup("search kind", S.t("svcSearch"), "", acts.map { PopItem(it.first) }, if (epg) searchKind else 0,
+            { acts[it].second() }, {}, { i ->
+                val h = histAt[i]
+                if (h != null) {
+                    showPopup(Popup("history row", acts[i].first, "", listOf(PopItem(S.t("histDel")), PopItem(S.t("cancel"))), 0, { j ->
+                        if (j == 0) {
+                            Storage.findHist[h.first]?.remove(h.second)
+                            Storage.save(this)
+                            AppLog.i("UI", "search history: row removed")
+                        }
+                        openSearch()
+                    }, { openSearch() }))
+                }
+            }))
     }
 
     // 1.6.0: search history / история поиска
@@ -1813,9 +1949,18 @@ class MainActivity : ComponentActivity(), NavHost {
         val keepCh = if (viewing) nav.shown?.channels?.getOrNull(nav.chanSel) else null
         val keepS = if (viewing) nav.shown?.progs?.getOrNull(nav.chanSel)?.file()?.s else null
         if (searchKind == 1) {
-            val n = findTitles(searchQuery, searchDays)
-            AppLog.i("UI", "search recount: " + (n?.channels?.size ?: 0))
-            if (n != null) searchCat = n else ui.findGone = progs.toSet()
+            // 0.7.1: in the background, as the search itself / в фоне, как и сам поиск
+            val q = searchQuery
+            val days = searchDays
+            val src = Epg.byKey
+            scope.launch {
+                val n = withContext(Dispatchers.Default) { findTitles(q, days) }
+                if (isFinishing || searchCat !== cat || src !== Epg.byKey) return@launch
+                AppLog.i("UI", "search recount: " + (n?.channels?.size ?: 0))
+                if (n != null) searchCat = n else ui.findGone = progs.toSet()
+                findRebuild(keepCh, keepS)
+            }
+            return
         } else {
             val gone = HashSet<Prog>()
             val out = progs.mapIndexed { i, p ->
@@ -1828,6 +1973,10 @@ class MainActivity : ComponentActivity(), NavHost {
             ui.findGone = gone
             AppLog.i("UI", "search desc: results linked to the new " + (if (changed) "guide" else "shift") + ", gone " + gone.size)
         }
+        findRebuild(keepCh, keepS)
+    }
+
+    private fun findRebuild(keepCh: Channel?, keepS: Long?) {
         rebuildRows(reset = false)
         if (keepCh != null && nav.shown?.id == Catalog.SEARCH) {
             val sc = nav.shown
@@ -1967,10 +2116,18 @@ class MainActivity : ComponentActivity(), NavHost {
         }
         val t0 = System.currentTimeMillis()
         if (kind == 1) {
-            val cat = findTitles(q, days)
-            AppLog.i("UI", "search programmes, days $days: " + q.length + " characters -> " + (cat?.channels?.size ?: 0) +
-                " in " + (System.currentTimeMillis() - t0) + " ms")
-            showResults(1, q, days, cat)
+            // 0.7.1: in the background: 4-6 s on the main thread made Android close the app
+            // ("the app is not responding")
+            // 0.7.1: в фоне: 4–6 с в главном потоке — и Android закрывал приложение («не отвечает»)
+            ui.busy = S.t("searching")
+            scope.launch {
+                val cat = withContext(Dispatchers.Default) { findTitles(q, days) }
+                ui.busy = ""
+                if (isFinishing) return@launch
+                AppLog.i("UI", "search programmes, days $days: " + q.length + " characters -> " + (cat?.channels?.size ?: 0) +
+                    " in " + (System.currentTimeMillis() - t0) + " ms")
+                showResults(1, q, days, cat)
+            }
             return
         }
         if (ui.epgState != "ready" || Epg.url.isEmpty()) {

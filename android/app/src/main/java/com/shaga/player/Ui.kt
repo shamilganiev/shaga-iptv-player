@@ -73,6 +73,7 @@ object Ui {
     val Text = Color(0xFFEEF1F7)
     val Muted = Color(0xFF8F9AB4)
     val Amber = Color(0xFFF5B83D)     // cursor / курсор
+    val Orange = Color(0xFFFF8A1F)    // 0.7.1: seek shift / сдвиг перемотки
     val Ink = Color(0xFF231803)       // text on amber / текст на янтарном
     val Error = Color(0xFFF28B7C)
     val Shade = Color(0xCC141C2E)     // list over the video / список поверх видео
@@ -107,6 +108,7 @@ class UiState {
     var posText by mutableStateOf("")      // position in full screen (archive, file) / позиция на полном экране
     var posFrac by mutableStateOf(-1f)
     var seekText by mutableStateOf("")     // 1.6.0: the seek target until OK / цель перемотки до OK
+    var seekShift by mutableStateOf("")    // 0.7.1: "Shift: -0:12:00" from the place that played / сдвиг
     var whereText by mutableStateOf("")    // 1.6.0: "Live" / "Archive: -0:45:34" / где показ
     var findOld by mutableStateOf(false)   // 1.6.0: results from the previous guide / результаты от прежней программы
     var findGone by mutableStateOf<Set<Prog>>(emptySet())   // 1.6.0: no longer in the guide / больше нет в программе
@@ -1027,8 +1029,11 @@ private fun FullscreenOverlay(ch: Channel, ui: UiState, infoTick: Int) {
                 }
                 // 1.6.0: the seek target (until OK) or where the show is / цель перемотки или где показ
                 if (ui.seekText.isNotEmpty()) {
+                    // 0.7.1: the shift in large orange letters, the target in light ones
+                    // 0.7.1: сдвиг — крупно оранжевым, цель — светлым
                     Spacer(Modifier.height(8.dp))
-                    Label(ui.seekText, color = Ui.Amber, size = 17, bold = true, maxLines = 2)
+                    if (ui.seekShift.isNotEmpty()) Label(ui.seekShift, color = Ui.Orange, size = 24, bold = true, maxLines = 1)
+                    Label(ui.seekText, color = Ui.Text, size = 17, maxLines = 2)
                 } else if (ui.whereText.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
                     Label(ui.whereText, color = Ui.Muted, size = 14, maxLines = 1)

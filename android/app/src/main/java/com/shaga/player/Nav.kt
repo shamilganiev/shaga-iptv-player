@@ -150,6 +150,7 @@ interface NavHost {
     fun seekPending(): Boolean
     fun seekApply()
     fun seekCancel(why: String): Boolean             // true = there was a target / цель была
+    fun seekProgStart()                              // 0.7.1: target = start of the programme / цель — начало передачи
 }
 
 class Nav(private val host: NavHost, startInKeyMode: Boolean) {
@@ -647,6 +648,8 @@ class Nav(private val host: NavHost, startInKeyMode: Boolean) {
                     if (ch != null && p != null && p.s >= 0) host.openProgrammeMenu(ch, p, false)
                 }
             }
+        } else {
+            host.seekProgStart()     // 0.7.1: long OK in full screen — start of the programme / начало передачи
         }
         host.navChanged()
     }

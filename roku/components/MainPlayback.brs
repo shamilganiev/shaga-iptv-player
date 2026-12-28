@@ -25,6 +25,8 @@ sub playbackInit()
     m.liveEver = false       ' the live channel has played / эфир хоть раз пошёл
     m.playAuto = false       ' the next playChannel is a restart / следующий playChannel — перезапуск
     m.seekBack = -1          ' 1.6.0: seek target, seconds back from now (0 = live); -1 = none / цель перемотки
+    m.seekFrom = 0           ' 1.6.1: where the show was at the first press / где был показ при первом нажатии
+    m.pstartT = -1           ' 1.6.1: asked "programme at" for the start key / запрос для кнопки «начало передачи»
     m.seekReqT = -1          ' asked "programme at" for the label / запрос передачи для подписи
     m.seekApplyT = -1        ' asked "programme at" for OK / запрос передачи для OK
     m.seekProg = invalid
@@ -156,7 +158,10 @@ sub seekKey(delta as integer)
         return
     end if
     base = m.seekBack
-    if base < 0 then base = curBack()
+    if base < 0 then
+        base = curBack()
+        m.seekFrom = base
+    end if
     b = base - delta
     mx = info.d * 86400
     if b > mx then b = mx
@@ -172,9 +177,75 @@ sub seekKey(delta as integer)
     end if
 end sub
 
+' 1.6.1: Instant Replay — target = the start of the programme the show (or the target) is in;
+' once more — the start of the previous one. Like any seek it shows the target and waits for OK.
+' 1.6.1: Instant Replay — цель «начало передачи», в которой показ (или цель); ещё раз — начало
+' предыдущей. Как любая перемотка: показывает цель и ждёт OK.
+sub seekProgStart()
+    info = archInfoPlaying()
+    if info = invalid then
+        showOsd()
+        return
+    end if
+    cur = m.seekBack
+    if cur < 0 then cur = curBack()
+    m.pstartT = CreateObject("roDateTime").AsSeconds() - cur
+    m.pstartFrom = cur
+    m.epgSvc.atReq = { key: epgKeyOf(m.channels[m.playingIx]), t: m.pstartT, id: "pstart" }
+end sub
+
+' The programme for the start key came / Пришла передача для кнопки «начало передачи»
+sub seekStartArrived(a as object)
+    it = a.item
+    if it = invalid then
+        dbg("PLAY", "seek: no programme for the start")
+        showOsd()
+        return
+    end if
+    ' Already at its start: the previous programme / Уже в начале — предыдущая передача
+    if a.id = "pstart" and a.t - it.s < 5 then
+        m.pstartT = it.s - 1
+        m.pstartFb = it
+        m.epgSvc.atReq = { key: a.key, t: m.pstartT, id: "pstart2" }
+        return
+    end if
+    info = archInfoPlaying()
+    if info = invalid then return
+    if m.seekBack < 0 then m.seekFrom = m.pstartFrom
+    b = CreateObject("roDateTime").AsSeconds() - it.s
+    mx = info.d * 86400
+    if b > mx then b = mx
+    if b < 0 then b = 0
+    m.seekBack = b
+    m.seekProg = it
+    dbg("PLAY", "seek: start of the programme " + hhmm(it.s))
+    showSeekOsd()
+    m.seekTimer.control = "stop"
+    m.seekTimer.control = "start"
+end sub
+
+' "-0:12:00" / "+0:03:00" / "-1 day 0:12:00": the shift from the place that played
+' «-0:12:00» / «+0:03:00» / «-1 день и 0:12:00»: сдвиг от места, которое играло
+function shiftText(d as integer) as string
+    a = d
+    if a < 0 then a = -a
+    days = a \ 86400
+    r = a mod 86400
+    hms = (r \ 3600).ToStr() + ":" + epgPad2((r \ 60) mod 60) + ":" + epgPad2(r mod 60)
+    sign = "±"
+    if d > 0 then sign = "-"
+    if d < 0 then sign = "+"
+    if days > 0 then return sign + days.ToStr() + " " + dayWord(days) + " " + hms
+    return sign + hms
+end function
+
 sub showSeekOsd()
     t = "→ " + seekLabel(m.seekBack)
     if m.seekProg <> invalid then t = t + "      " + hhmm(m.seekProg.s) + "   " + m.seekProg.t
+    ' 1.6.1: the shift large and orange, the target in white / сдвиг — крупно оранжевым, цель — белым
+    m.osdShift.text = m.S.seekShift.Replace("{v}", shiftText(m.seekBack - m.seekFrom))
+    m.osdShift.visible = true
+    m.osdSub.color = "0xFFFFFFFF"
     m.osdSub.text = t
     m.osdHint.text = m.S.seekOk
     m.osd.visible = true
@@ -182,6 +253,7 @@ sub showSeekOsd()
 end sub
 
 function seekCancel(why as string) as boolean
+    m.pstartT = -1
     if m.seekBack < 0 then return false
     m.seekBack = -1
     m.seekApplyT = -1
@@ -198,6 +270,7 @@ end sub
 sub seekApply()
     b = m.seekBack
     m.seekBack = -1
+    m.pstartT = -1
     m.seekTimer.control = "stop"
     if b < 0 or m.playingIx < 0 then return
     dbg("PLAY", "seek: OK at " + b.ToStr() + " s back")
@@ -211,7 +284,11 @@ end sub
 
 ' The programme at the target came from the service / Передача в момент цели пришла от службы
 sub seekAtAns(a as object)
-    if a.id = "label" then
+    if a.id = "pstart" or a.id = "pstart2" then
+        if a.t <> m.pstartT or m.playingIx < 0 then return
+        if a.id = "pstart2" and a.item = invalid then a.item = m.pstartFb      ' no previous one: stay / предыдущей нет — остаёмся
+        seekStartArrived(a)
+    else if a.id = "label" then
         if m.seekBack < 0 or a.t <> m.seekReqT then return
         m.seekProg = a.item
         showSeekOsd()
@@ -591,6 +668,8 @@ sub showOsd()
         showSeekOsd()
         return
     end if
+    m.osdShift.visible = false
+    m.osdSub.color = "0xD0CCE0FF"
     ch = m.channels[m.playingIx]
     m.osdTitle.text = (m.playingIx + 1).ToStr() + "   " + ch.t
     g = ch.g

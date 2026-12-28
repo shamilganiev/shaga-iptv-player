@@ -195,6 +195,7 @@ var I18N = {
     findTitlePrefix: 'Programmes:',
     findDescPrefix: 'Descriptions:',
     // 1.6.0
+    seekShift: 'Shift: {v}',
     seekLive: 'Live', seekArch: 'Archive: -{t}', seekArchDays: 'Archive: -{d} {w} {t}', seekOk: 'OK — watch',
     dayForms: 'day|days', hourShort: 'h',
     ctxShift: 'Guide shift',
@@ -398,6 +399,7 @@ var I18N = {
     findTitlePrefix: 'Programas:',
     findDescPrefix: 'Descripciones:',
     // 1.6.0
+    seekShift: 'Desplazamiento: {v}',
     seekLive: 'En directo', seekArch: 'Archivo: -{t}', seekArchDays: 'Archivo: -{d} {w} y {t}', seekOk: 'OK — ver',
     dayForms: 'día|días', hourShort: 'h',
     ctxShift: 'Desfase de la guía',
@@ -600,6 +602,7 @@ var I18N = {
     findTitlePrefix: 'Передачи:',
     findDescPrefix: 'Описания:',
     // 1.6.0
+    seekShift: 'Сдвиг: {v}',
     seekLive: 'Эфир', seekArch: 'Архив: -{t}', seekArchDays: 'Архив: -{d} {w} и {t}', seekOk: 'OK — смотреть',
     dayForms: 'день|дня|дней', hourShort: 'ч',
     ctxShift: 'Сдвиг программы',

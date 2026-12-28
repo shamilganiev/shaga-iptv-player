@@ -10,9 +10,9 @@ The app contains no channels: you add a link to a playlist you are allowed to us
 
 | Platform | Latest version |
 |---|---|
-| Roku | 1.6.0 |
-| LG webOS | 1.6.0 |
-| Android | 0.7.0 |
+| Roku | 1.6.1 |
+| LG webOS | 1.6.1 |
+| Android | 0.7.1 |
 
 ## Folders / Папки
 

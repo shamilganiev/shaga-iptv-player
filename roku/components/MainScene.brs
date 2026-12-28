@@ -87,6 +87,7 @@ sub init()
     m.osdTitle = m.top.findNode("osdTitle")
     m.osdSub = m.top.findNode("osdSub")
     m.osdHint = m.top.findNode("osdHint")
+    m.osdShift = m.top.findNode("osdShift")      ' 1.6.1
     m.welcome = m.top.findNode("welcome")
     m.keyCatcher = m.top.findNode("keyCatcher")
     m.catTimer = m.top.findNode("catTimer")
@@ -1012,6 +1013,8 @@ function onKeyEvent(key as string, press as boolean) as boolean
             zap(zapDelta(false))
         else if key = "OK" and m.seekBack >= 0 then
             seekApply()
+        else if key = "OK" and m.videoState = "error" then
+            restartStream()      ' 1.6.1: after an error OK restarts the stream / после ошибки OK перезапускает поток
         else if key = "OK" then
             ' 1.4.1: OK folds the video back to the lists; OK there opens the full screen again
             ' 1.4.1: OK сворачивает видео обратно к спискам; OK там снова открывает полный экран
@@ -1026,8 +1029,9 @@ function onKeyEvent(key as string, press as boolean) as boolean
         else if key = "fastforward" then
             seekBy(30)
         else if key = "replay" then
-            seekCancel("replay")
-            restartStream()      ' 1.5.0: live/archive — restart of the stream; files — 15 s back / перезапуск потока; файлы — 15 с назад
+            ' 1.6.1: target = start of the programme (waits for OK); files — 15 s back
+            ' 1.6.1: цель — начало передачи (ждёт OK); файлы — 15 с назад
+            if isFile then seekBy(-15) else seekProgStart()
         else if key = "play" then
             togglePause()
         else if key = "options" then

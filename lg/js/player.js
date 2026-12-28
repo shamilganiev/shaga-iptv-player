@@ -41,6 +41,7 @@ var Player = {
   playAuto: false,  // следующий start — перезапуск, а не новый выбор
   restartAt: 0,     // последний автоперезапуск (ошибка и конец потока приходят парой)
   seekBack: null,   // 1.6.0: цель перемотки — секунды назад от «сейчас» (0 — эфир); null — нет
+  seekFrom: 0,      // 1.6.1: где был показ при первом нажатии (секунды назад) — от него считается «Сдвиг»
   seekTimer: null,  // цель отменяется через 15 с без нажатий
   SEEK_IDLE_MS: 15000,
   BUF_MS: 25000,
@@ -381,11 +382,40 @@ var Player = {
     var info = this.archInfo(), self = this;
     if (!info) { this.drawBanner(); this.showBanner(); return; }
     var base = this.seekBack != null ? this.seekBack : this.curBack();
+    if (this.seekBack == null) this.seekFrom = base;
     this.seekBack = Math.max(0, Math.min(base - delta, info.d * 86400));
     this.drawBanner();
     this.showBanner(true);
     clearTimeout(this.seekTimer);
     this.seekTimer = setTimeout(function () { self.seekCancel('15 с без нажатий'); }, this.SEEK_IDLE_MS);
+  },
+
+  // 1.6.1: зелёная кнопка — цель «начало передачи», в которой показ (или цель); ещё раз — начало
+  // предыдущей. Как любая перемотка: показывает цель и ждёт OK. Файлы — 15 с назад.
+  seekProgStart: function () {
+    var info = this.archInfo(), self = this;
+    if (this.isFile()) { this.seekFile(-15); return; }
+    if (!info) { this.drawBanner(); this.showBanner(); return; }
+    var now = Math.floor(Date.now() / 1000), cur = this.seekBack != null ? this.seekBack : this.curBack();
+    var at = now - cur, p = this.progAt(at);
+    if (p && at - Math.floor(p.s / 1000) < 5) p = this.progAt(Math.floor(p.s / 1000) - 1) || p;
+    if (!p) { Log.info('Перемотка: передачи для начала нет'); this.drawBanner(); this.showBanner(); return; }
+    if (this.seekBack == null) this.seekFrom = cur;
+    this.seekBack = Math.max(0, Math.min(now - Math.floor(p.s / 1000), info.d * 86400));
+    Log.info('Перемотка: начало передачи ' + EPG.hm(p.s));
+    this.drawBanner();
+    this.showBanner(true);
+    clearTimeout(this.seekTimer);
+    this.seekTimer = setTimeout(function () { self.seekCancel('15 с без нажатий'); }, this.SEEK_IDLE_MS);
+  },
+
+  // 1.6.1: «-0:12:00» / «+0:03:00» / «-1 день и 0:12:00» — сдвиг от места, которое играло
+  shiftText: function (d) {
+    var a = Math.abs(Math.floor(d)), days = Math.floor(a / 86400), r = a % 86400;
+    var h = Math.floor(r / 3600), m = Math.floor(r / 60) % 60, x = r % 60;
+    var hms = h + ':' + (m < 10 ? '0' : '') + m + ':' + (x < 10 ? '0' : '') + x;
+    var sign = d > 0 ? '-' : d < 0 ? '+' : '±';
+    return sign + (days ? days + ' ' + plural(days, t('dayForms')) + ' ' : '') + hms;
   },
 
   seekCancel: function (why) {
@@ -574,8 +604,17 @@ var Player = {
     st.classList.toggle('seek', this.seekBack != null);
     if (this.seekBack != null) {
       // 1.6.0: цель перемотки и передача в тот момент; OK — смотреть
+      // 1.6.1: сверху крупно оранжевым — сдвиг от места, которое играло; под ним светлым — цель
       var tp = this.seekBack >= 30 ? this.progAt(Math.floor(Date.now() / 1000) - this.seekBack) : null;
-      st.textContent = '→ ' + this.seekLabel(this.seekBack) + '\n' + (tp ? EPG.hm(tp.s) + ' ' + tp.t + ' · ' : '') + t('seekOk');
+      st.innerHTML = '';
+      var sh = document.createElement('div');
+      sh.className = 's-shift';
+      sh.textContent = t('seekShift', { v: this.shiftText(this.seekBack - this.seekFrom) });
+      var tg = document.createElement('div');
+      tg.className = 's-target';
+      tg.textContent = '→ ' + this.seekLabel(this.seekBack) + '\n' + (tp ? EPG.hm(tp.s) + ' ' + tp.t + ' · ' : '') + t('seekOk');
+      st.appendChild(sh);
+      st.appendChild(tg);
       return;
     }
     st.textContent = this.state === 'loading' ? t('stConnecting')
@@ -650,6 +689,7 @@ var Player = {
       case K.YELLOW: if (this.ch) { App.toggleFav(this.ch); this.drawBanner(); this.showBanner(); } return true;
       case K.BLUE: App.show('settings'); return true;
       case K.STOP: this.seekCancel('Stop'); this.restart(); return true;     // 1.5.0: Stop — перезапуск потока
+      case K.GREEN: this.seekProgStart(); return true;                      // 1.6.1: начало передачи
     }
     return false;
   }

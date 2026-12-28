@@ -312,7 +312,10 @@ body.has-video #browser {
 .b-status { max-width: 640px; font-size: 28px; color: var(--muted); text-align: right; }
 .b-status.err { color: var(--error); }
 /* 1.6.0: цель перемотки — до OK */
-.b-status.seek { color: var(--amber); font-weight: 600; max-width: 900px; white-space: pre-line; }
+.b-status.seek { color: var(--text); max-width: 900px; white-space: pre-line; }
+/* 1.6.1: сдвиг от места, которое играло — крупно оранжевым; цель — светлым */
+.b-status .s-shift { color: #FF8A1F; font-size: 40px; font-weight: 700; line-height: 1.2; }
+.b-status .s-target { color: var(--text); font-size: 28px; }
 
 /* Ввод номера канала — цифры, как на табло тюнера */
 #numosd {

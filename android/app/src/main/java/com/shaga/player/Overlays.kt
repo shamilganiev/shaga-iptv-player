@@ -25,7 +25,8 @@ class Popup(
     val items: List<PopItem>,
     start: Int,
     val onPick: (Int) -> Unit,
-    val onCancel: () -> Unit = {}
+    val onCancel: () -> Unit = {},
+    val onLong: ((Int) -> Unit)? = null     // 0.7.1: long OK on an item / долгое OK на пункте
 ) {
     var message = message
     var sel = start.coerceIn(0, maxOf(0, items.size - 1))
