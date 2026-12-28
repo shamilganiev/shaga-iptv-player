@@ -153,6 +153,7 @@ function parseM3u(text as string) as dynamic
     groups = []
     epgUrl = ""
     hdrCatch = invalid
+    hdrShift = 0
     groupPos = {}
     pending = invalid
     pendingGrp = ""
@@ -167,7 +168,9 @@ function parseM3u(text as string) as dynamic
             up = UCase(line.Left(11))
             if up.Left(7) = "#EXTM3U" then
                 epgUrl = pickEpgUrl(line, rxAttr)
-                hdrCatch = parseCatchup(lineAttrs(line, rxAttr))
+                ha = lineAttrs(line, rxAttr)
+                hdrCatch = parseCatchup(ha)
+                hdrShift = parseShift(ha["tvg-shift"])
             else if up.Left(8) = "#EXTINF:" then
                 pending = parseExtinf(line, rxAttr, rxTitle)
                 pendingGrp = ""
@@ -202,6 +205,8 @@ function parseM3u(text as string) as dynamic
                 if hdrCatch.cs <> "" then ch.cs = hdrCatch.cs
                 ch.cd = hdrCatch.cd
             end if
+            ' 1.6.0: tvg-shift of the header for channels without their own / tvg-shift из заголовка
+            if ch.sh = invalid and hdrShift <> 0 then ch.sh = hdrShift
             if ch.id = "" then ch.id = ch.t
             fmt = detectFormat(line)
             ch.f = fmt.f
@@ -290,6 +295,8 @@ function parseExtinf(line as string, rxAttr as object, rxTitle as object) as obj
     if a["user-agent"] <> invalid then ch.ua = a["user-agent"]
     if a["http-user-agent"] <> invalid then ch.ua = a["http-user-agent"]
     if a["http-referrer"] <> invalid then ch.rf = a["http-referrer"]
+    ' 1.6.0: tvg-shift — guide shift of the channel, kept in seconds / сдвиг программы канала, в секундах
+    if a["tvg-shift"] <> invalid then ch.sh = parseShift(a["tvg-shift"])
     c = parseCatchup(a)
     if c <> invalid then
         ch.cu = c.cu
@@ -297,6 +304,18 @@ function parseExtinf(line as string, rxAttr as object, rxTitle as object) as obj
         ch.cd = c.cd
     end if
     return ch
+end function
+
+'"+3", "-2.5" hours -> seconds (from -12 to +12 h); anything else -> 0
+' «+3», «-2.5» часа -> секунды (от −12 до +12 ч); прочее -> 0
+function parseShift(v as dynamic) as integer
+    if v = invalid then return 0
+    t = v.Trim().Replace(",", ".")
+    if t.Left(1) = "+" then t = t.Mid(1)
+    if t = "" then return 0
+    h = Val(t)
+    if h > 12 or h < -12 then return 0
+    return CInt(h * 3600)
 end function
 
 ' Stream format by the URL path / Формат потока по пути ссылки
